@@ -26,7 +26,7 @@ class Out:
                 raise self.fail[name]
             return {"link": ("page1", "https://pay.example/1"), "quote": {"usd": self.usd, "stock": 500, "ship": "X", "days": ""}, "order": ("SUP1", self.usd), "refund": "r1", "send": "sent",
                     "track": {"tracking": None, "carrier": None, "delivered": False}, "launch": {"campaign": "c1"}, "stats": self.st,
-                    "fetch": self.inbox, "search": [], "post": "p1"}.get(name)
+                    "fetch": self.inbox, "search": [], "post": "p1", "doc": ("D1", 7)}.get(name)
         return f
 
 
@@ -252,6 +252,47 @@ class Outside(Base):
         self.assertEqual(p.verify(raw, {"hash": sig, "user-agent": "PayPlus"})["order"], "H1")
         self.assertRaises(Refused, p.verify, raw.replace(b"149", b"150"), {"hash": sig, "user-agent": "PayPlus"})
         self.assertRaises(Refused, p.verify, raw, {"user-agent": "PayPlus"})
+
+    def test_receipts(self):
+        self.c.set("connectors", {**self.c.get("connectors"), "receipts": "morning"})
+        o = self.buy()
+        self.c.run_actions()
+        self.e.mark_paid(o, 149.0, "ILS", "tx-" + o, "page1")  # the same callback again
+        self.c.run_actions()
+        self.assertEqual(self.out.calls.count("doc"), 1)
+        self.assertEqual((self.act("receipt")["status"], self.c.get("doc:" + o)), ("done", "D1"))
+        self.c.propose("refund", "r", "", {"order": o, "amount": 149}, 149)
+        self.ok("refund")
+        self.c.run_actions()
+        self.assertIsNone(self.act("credit_note"))  # an exempt business has no credit notes: the owner is reminded
+        self.assertTrue(self.c.one("select 1 from log where msg like 'להוציא זיכוי%'"))
+
+    def test_unclear_receipt_is_not_repeated(self):
+        self.c.set("connectors", {**self.c.get("connectors"), "receipts": "morning"})
+        self.out.fail["doc"] = Unsure("timeout")
+        self.buy()
+        self.c.run_actions()
+        self.c.run_actions()
+        self.assertEqual((self.out.calls.count("doc"), self.act("receipt")["status"]), (1, "unsure"))
+
+    def test_receipt_requests(self):
+        for k in ("PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "MORNING_CLIENT_ID", "MORNING_CLIENT_SECRET"):
+            self.c.set_secret(k, "1")
+        o, sent, real = self.c.one("select * from orders where id=?", self.buy()), [], connect.http
+
+        def http(method, url, body=None, headers=None, **k):
+            sent.append((url, body))
+            return {"accessToken": "t", "id": "m1", "docUID": "p1", "number": 5}
+        connect.http = http
+        try:
+            self.assertEqual(connect.Morning(self.c).doc("receipt", o, "מוצר", 149.0, False, "k"), ("m1", 5))
+            self.assertEqual((sent[-1][1]["type"], sent[-1][1]["payment"][0]["price"], sent[-1][1]["income"][0]["vatType"]), (400, 149.0, 0))
+            connect.Morning(self.c).doc("credit", o, "מוצר", 50.0, True, "k", "m1")
+            self.assertEqual((sent[-1][1]["type"], sent[-1][1]["linkedDocumentIds"]), (330, ["m1"]))
+            self.assertEqual(connect.PayPlusDocs(self.c).doc("invoice", o, "מוצר", 149.0, True, "H-sale"), ("p1", 5))
+            self.assertTrue(sent[-1][0].endswith("/books/docs/new/inv_tax_receipt") and sent[-1][1]["unique_identifier"] == "H-sale" and sent[-1][1]["transaction_uuid"] == o["txn"])
+        finally:
+            connect.http = real
 
     def test_failed_ad_is_left_off(self):
         for k in ("META_TOKEN", "META_AD_ACCOUNT", "META_PAGE_ID"):

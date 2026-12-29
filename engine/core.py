@@ -32,6 +32,7 @@ POLICY = {
     "ad_pause": ("עצירת מודעה", "auto", 0), "price_change": ("שינוי מחיר", "ask", 0),
     "product_switch": ("החלפת מוצר", "ask", 0), "store_open": ("בניית חנות חדשה", "ask", 0),
     "confirm_payment": ("אישור קבלת תשלום", "ask", 0), "add_tracking": ("הזנת מספר מעקב", "ask", 0),
+    "receipt": ("קבלה או חשבונית ללקוח", "auto", 0), "credit_note": ("חשבונית זיכוי ללקוח", "auto", 0),
     "reply": ("תשובה ללקוח, עובדות מההזמנה", "auto", 0), "reply_free": ("תשובה ללקוח, ניסוח חופשי", "ask", 0),
     "site_copy": ("ניסוח חדש באתר", "auto", 0), "social_post": ("פוסט ברשתות", "auto", 0),
 }
@@ -41,13 +42,13 @@ SAFE_RETRY = {"ad_pause", "site_copy", "price_change"}
 
 DEFAULTS = {
     "running": True, "policy": {k: {"mode": m, "max": x} for k, (_, m, x) in POLICY.items()},
-    "connectors": {"payments": "off", "supplier": "manual", "mail": "off", "ads": "off", "social": "off", "brain": "none"},
+    "connectors": {"payments": "off", "supplier": "manual", "mail": "off", "ads": "off", "social": "off", "receipts": "off", "brain": "none"},
     "limits": {"auto_daily": 300, "ads_daily": 60, "ad_start": 30, "cash_start": 0, "cash_reserve": 500, "payout_days": 30,
                "target_roas": 2.0, "active_ads": 2, "ai_calls_daily": 100, "cost_rise_pct": 15, "switch_min_days": 21},
     "market": {"niche": "", "watch": [], "keywords": [], "auto": []},
     "public_url": "", "confirmed": [],
 }
-SECRETS = ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "PAYPLUS_PAGE_UID", "CJ_API_KEY", "MAIL_USER", "MAIL_PASSWORD", "META_TOKEN", "META_AD_ACCOUNT",
+SECRETS = ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "PAYPLUS_PAGE_UID", "MORNING_CLIENT_ID", "MORNING_CLIENT_SECRET", "CJ_API_KEY", "MAIL_USER", "MAIL_PASSWORD", "META_TOKEN", "META_AD_ACCOUNT",
            "META_PAGE_ID", "UPLOAD_POST_API_KEY", "UPLOAD_POST_USER", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]
 
 

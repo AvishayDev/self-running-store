@@ -9,8 +9,9 @@ from core import DEFAULTS, POLICY, ROOT, SECRETS, Core, Refused, Unsure
 
 DAY = 86400
 CHOICES = {"payments": ["off", "payplus", "links"], "supplier": ["manual", "cj"], "mail": ["off", "imap"], "ads": ["off", "meta"], "social": ["off", "uploadpost"],
+           "receipts": ["off", "payplus_docs", "morning", "manual"],
            "brain": ["none", "anthropic", "openai", "claude_cli"]}
-NEEDS = {"payplus": ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "PAYPLUS_PAGE_UID"], "cj": ["CJ_API_KEY"], "imap": ["MAIL_USER", "MAIL_PASSWORD"], "meta": ["META_TOKEN", "META_AD_ACCOUNT", "META_PAGE_ID"],
+NEEDS = {"payplus": ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "PAYPLUS_PAGE_UID"], "payplus_docs": ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY"], "morning": ["MORNING_CLIENT_ID", "MORNING_CLIENT_SECRET"], "cj": ["CJ_API_KEY"], "imap": ["MAIL_USER", "MAIL_PASSWORD"], "meta": ["META_TOKEN", "META_AD_ACCOUNT", "META_PAGE_ID"],
          "uploadpost": ["UPLOAD_POST_API_KEY", "UPLOAD_POST_USER"], "anthropic": ["ANTHROPIC_API_KEY"], "openai": ["OPENAI_API_KEY"], "telegram": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]}
 
 
@@ -91,7 +92,7 @@ class App:
         c, con, seen = self.c, self.c.get("connectors"), self.c.get("confirmed")
         b = c.config()["business"]
         rows = [("business", all(v for v in b.values()), 1), ("limits", "limits" in seen, 1), ("brain", con["brain"] not in ("none", "off"), 1), ("supplier", con["supplier"] == "cj", 0),
-                ("market", "market" in seen, 0), ("payments", con["payments"] != "off", 1), ("address", c.get("public_url").startswith("https://"), 1), ("mail", con["mail"] != "off", 0),
+                ("market", "market" in seen, 0), ("payments", con["payments"] != "off", 1), ("receipts", con["receipts"] != "off", 1), ("address", c.get("public_url").startswith("https://"), 1), ("mail", con["mail"] != "off", 0),
                 ("phone", bool(c.secret("TELEGRAM_CHAT_ID")), 0), ("store", bool(c.product()), 1), ("test", bool(c.one("select 1 from ledger where kind='sale'")), 1),
                 ("ads", con["ads"] != "off", 0), ("social", con["social"] != "off", 0)]
         return [{"id": i, "done": bool(d), "must": bool(m)} for i, d, m in rows]
@@ -188,9 +189,12 @@ class App:
             c.log("owner", "info", "הגבולות עודכנו")
         elif name == "market":
             m = c.get("market")
-            m["niche"] = str(b.get("niche", ""))[:60]
-            m["keywords"] = [w.strip()[:40] for w in str(b.get("keywords", "")).split(",") if w.strip()][:12]
-            m["watch"] = [u.strip().rstrip("/") for u in str(b.get("watch", "")).split(",") if re.fullmatch(r"https://[\w.-]+\.[a-z]{2,}/?", u.strip())][:10]
+            if "niche" in b:
+                m["niche"] = str(b["niche"])[:60]
+            if "keywords" in b:
+                m["keywords"] = [w.strip()[:40] for w in str(b["keywords"]).split(",") if w.strip()][:12]
+            if "watch" in b:
+                m["watch"] = [u.strip().rstrip("/") for u in str(b["watch"]).split(",") if re.fullmatch(r"https://[\w.-]+\.[a-z]{2,}/?", u.strip())][:10]
             c.set("market", m)
             self.confirm("market")
         elif name == "secret":
@@ -307,6 +311,8 @@ class App:
                 last = self.c.one("select msg from log where agent='brain' order by id desc limit 1")
                 raise Refused(last["msg"][:260] if last else "המודל לא ענה")
             return "המודל עונה"
+        if what == "receipts" and kind == "manual":
+            return "על כל מכירה תופיע ביומן תזכורת להפיק קבלה"
         return connect.get(self.c, what).ping()
 
     def bot(self, b):

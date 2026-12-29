@@ -25,6 +25,9 @@ class Fake:
     def refund(self, o, amount):
         return "demo-refund"
 
+    def doc(self, kind, o, title, amount, vat, key, source=None):
+        return "demo-doc-" + key, 1000 + self.c.val("select count(*) from actions where kind in('receipt','credit_note')")
+
     # supplier
     def quote(self, s, units):
         goods = s["unit_usd"] * units

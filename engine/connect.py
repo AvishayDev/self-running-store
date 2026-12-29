@@ -11,7 +11,7 @@ def get(core, what):
         import demo
         return demo.Fake(core)
     table = {"payments": {"payplus": PayPlus, "links": Links}, "supplier": {"cj": CJ, "manual": Manual}, "mail": {"imap": Mail},
-             "ads": {"meta": Meta}, "social": {"uploadpost": UploadPost}}
+             "ads": {"meta": Meta}, "social": {"uploadpost": UploadPost}, "receipts": {"payplus_docs": PayPlusDocs, "morning": Morning}}
     cls = table[what].get(name)
     return cls(core) if cls else None
 
@@ -33,7 +33,10 @@ class PayPlus:
 
     def link(self, o, title):
         u = self.c.get("public_url").rstrip("/")
+        # when this system issues the receipts, the payment page must not issue a second one
+        own = {"initial_invoice": False} if self.c.get("connectors")["receipts"] in ("payplus_docs", "morning") else {}
         d = self.call("/PaymentPages/generateLink", {
+            **own,
             "payment_page_uid": self.c.secret("PAYPLUS_PAGE_UID", True), "amount": o["total"], "currency_code": "ILS", "charge_method": 1,
             "more_info": o["id"], "refURL_success": u + "/thanks.html", "refURL_callback": u + "/hook/payplus",
             "sendEmailApproval": True, "sendEmailFailure": False,
@@ -86,6 +89,68 @@ class Links:
         if not all(x["payment_link"] for x in self.c.product()["options"]):
             raise Refused("חסרים קישורי תשלום למוצר")
         return "קישורים קבועים, כל תשלום מאושר ידנית"
+
+
+# ---------- receipts ----------
+class PayPlusDocs:
+    """docs.payplus.co.il, Invoice+: books/docs/new/{type}. unique_identifier makes PayPlus refuse a second copy of the same document."""
+
+    def __init__(self, core):
+        self.c, self.base = core, os.environ.get("PAYPLUS_BASE", "https://restapi.payplus.co.il/api/v1.0")
+
+    def head(self):
+        return {"api-key": self.c.secret("PAYPLUS_API_KEY", True), "secret-key": self.c.secret("PAYPLUS_SECRET_KEY", True)}
+
+    def doc(self, kind, o, title, amount, vat, key, source=None):
+        body = {"customer": {"name": o["name"], "email": o["email"], "phone": o["phone"]}, "items": [{"name": title, "price": amount, "quantity": 1}],
+                "payments": [{"payment_type": "credit-card", "amount": amount}], "totalAmount": amount, "currency_code": "ILS", "language": "he",
+                "send_document_email": True, "more_info": o["id"], "unique_identifier": key}
+        if vat:
+            body["vatType"] = "vat-type-included"
+        if self.c.get("connectors")["payments"] == "payplus" and kind != "credit":
+            body["transaction_uuid"] = o["txn"]
+        r = http("POST", self.base + "/books/docs/new/" + {"receipt": "inv_receipt", "invoice": "inv_tax_receipt", "credit": "inv_refund"}[kind], body, self.head())
+        if not r.get("docUID"):
+            raise Unsure("PayPlus לא החזיר מספר מסמך: %s" % str(r)[:200])
+        return r["docUID"], r.get("number")
+
+    def ping(self):
+        http("GET", self.base + "/books/doc_types", None, self.head())
+        return "מחובר. המסמך הראשון יופק במכירה הבאה"
+
+
+class Morning:
+    """developers.morning.co: oauth/token, then documents. There is no idempotency key, so an unclear answer waits for the owner."""
+
+    def __init__(self, core):
+        self.c = core
+
+    def token(self):
+        r = http("POST", "https://api.morning.co/idp/v1/oauth/token", {"grant_type": "client_credentials", "client_id": self.c.secret("MORNING_CLIENT_ID", True), "client_secret": self.c.secret("MORNING_CLIENT_SECRET", True)})
+        if not r.get("accessToken"):
+            raise Refused("morning לא נתן גישה")
+        return r["accessToken"]
+
+    def doc(self, kind, o, title, amount, vat, key, source=None):
+        try:
+            head = {"Authorization": "Bearer " + self.token()}
+        except Unsure as e:  # nothing was issued yet
+            raise Refused(str(e))
+        body = {"type": {"receipt": 400, "invoice": 320, "credit": 330}[kind], "lang": "he", "currency": "ILS", "vatType": 0, "description": "הזמנה " + o["id"], "remarks": "עסקה " + str(o["txn"]),
+                "client": {"name": o["name"], "emails": [o["email"]], "phone": o["phone"], "address": o["address"], "city": o["city"], "zip": o["zip"] or ""},
+                "income": [{"description": title, "quantity": 1, "price": amount, "currency": "ILS", "vatType": 1 if vat else 0}]}
+        if kind != "credit":
+            body["payment"] = [{"date": self.c.day(o["paid_at"]), "type": 3, "price": amount, "currency": "ILS", "cardType": 0, "dealType": 1}]
+        elif source:
+            body.update(linkedDocumentIds=[source], linkType="link")
+        r = http("POST", "https://api.greeninvoice.co.il/api/v1/documents", body, head)
+        if not r.get("id"):
+            raise Unsure("morning לא החזיר מספר מסמך: %s" % str(r)[:200])
+        return r["id"], r.get("number")
+
+    def ping(self):
+        self.token()
+        return "מחובר. המסמך הראשון יופק במכירה הבאה"
 
 
 # ---------- supplier ----------

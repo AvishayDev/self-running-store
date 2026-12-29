@@ -4,12 +4,13 @@
   start [--demo] [--no-open]                 run here, and open a private one-time link
   link [--demo] [--server]                   a new one-time link
   status [--demo] [--server]                 what is still missing
+  fill                                       save details from JSON on stdin: business, url, limits, market, ids. Never keys or passwords
   tunnel                                     a temporary public address, for a look from outside (needs cloudflared)
   deploy --to root@1.2.3.4 --domain shop.com [--install-docker] [--with-data]
   stop [--demo]
 
 Every install makes its own password, keys and data. Nothing here prints a secret except the one-time link."""
-import argparse, hashlib, io, json, os, platform, re, secrets, shutil, signal, socket, subprocess, sys, tarfile, time, urllib.request, webbrowser
+import argparse, hashlib, io, json, os, platform, re, secrets, shutil, signal, socket, subprocess, sys, tarfile, time, urllib.error, urllib.request, webbrowser
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMPOSE = "docker compose -f engine/docker-compose.yml"
@@ -140,6 +141,33 @@ class Session:
             return json.load(r)
 
 
+FILL = {"business": ("legal_name", "id_number", "address", "phone", "email", "vat_status"), "limits": ("cash_start", "cash_reserve", "ads_daily"), "market": ("niche", "keywords", "watch"),
+        "ids": ("META_AD_ACCOUNT", "META_PAGE_ID", "UPLOAD_POST_USER", "MAIL_USER")}
+
+
+def cmd_fill(a):
+    try:
+        d = json.loads(sys.stdin.read())
+        bad = [k for k in d if k not in FILL and k != "url"] + [k for g in FILL for k in d.get(g, {}) if k not in FILL[g]]
+    except (ValueError, TypeError, AttributeError):
+        die("צריך JSON תקין")
+    if bad:
+        die("אי אפשר למלא מכאן: %s. מפתחות וסיסמאות מקלידים בלוח הבקרה" % ", ".join(map(str, bad)))
+    s = Session(folder(a.demo))
+    try:
+        if d.get("business") or "url" in d:
+            s.post("store", {k: d[k] for k in ("business", "url") if k in d})
+        if d.get("limits"):
+            s.post("limits", {"values": d["limits"]})
+        if d.get("market"):
+            s.post("market", d["market"])
+        for k, v in d.get("ids", {}).items():
+            s.post("secret", {"name": k, "value": str(v)})
+    except urllib.error.HTTPError as e:
+        die(json.loads(e.read()).get("error", "HTTP %d" % e.code))
+    print("נשמר: " + ", ".join(d))
+
+
 def cmd_stop(a):
     data = folder(a.demo)
     if not running(data):
@@ -256,7 +284,7 @@ def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["check", "start", "link", "status", "tunnel", "deploy", "stop"])
+    ap.add_argument("cmd", choices=["check", "start", "link", "status", "fill", "tunnel", "deploy", "stop"])
     for f in ("demo", "no-open", "server", "install-docker", "with-data"):
         ap.add_argument("--" + f, action="store_true")
     ap.add_argument("--to", default="")

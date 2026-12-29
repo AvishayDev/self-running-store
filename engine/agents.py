@@ -152,7 +152,18 @@ class Engine:
         ship = cfg["ship"]
         self.mail(o, "paid", "הזמנה %s התקבלה" % order, "ההזמנה שלך התקבלה והתשלום עבר: %.0f ₪.\nהמשלוח מגיע מחו\"ל, בדרך כלל תוך %d עד %d ימים. נשלח מספר מעקב כשהחבילה תצא." % (
             amount, ship["supplier_lead_days"] + ship["transit_days"][0], ship["supplier_lead_days"] + ship["transit_days"][1]))
+        self.receipt(self.order(order), amount)
         return True
+
+    def receipt(self, o, amount, refund=None):
+        """Every sale gets a document, and every refund of a VAT business gets a credit note."""
+        mode, exempt = self.c.get("connectors")["receipts"], self.c.config()["business"]["vat_status"] == "patur"
+        what = "זיכוי" if refund else "קבלה" if exempt else "חשבונית מס קבלה"
+        if mode in ("off", "manual") or (refund and exempt):
+            self.c.log("finance", "warn", "להוציא %s על %.2f ₪ להזמנה %s. המערכת לא מפיקה את המסמך הזה" % (what, amount, o["id"]), "order:" + o["id"])
+            return
+        self.c.propose("credit_note" if refund else "receipt", "%s על %.2f ₪ ל%s, הזמנה %s" % (what, amount, o["name"], o["id"]), "המסמך נשלח ללקוח במייל", {"order": o["id"], "sum": amount, "key": refund or "sale"},
+                       0, "doc:%s:%s" % (o["id"], refund or "sale"), "finance")
 
     def mail(self, o, tag, subject, text, kind="reply", msg=None, reply_to=None, title=None, reason="", inputs=None, force=False, agent="support"):
         if self.c.get("connectors")["mail"] == "off":
@@ -686,7 +697,7 @@ class Engine:
     def need(self, what):
         x = connect.get(self.c, what)
         if not x:
-            raise Refused({"payments": "סליקה", "mail": "תיבת מייל", "ads": "מודעות", "social": "רשתות חברתיות", "supplier": "ספק"}[what] + " לא מחובר")
+            raise Refused({"payments": "סליקה", "mail": "תיבת מייל", "ads": "מודעות", "social": "רשתות חברתיות", "supplier": "ספק", "receipts": "הפקת קבלות"}[what] + " לא מחובר")
         return x
 
     def ok_confirm_payment(self, p, a, r):
@@ -724,11 +735,29 @@ class Engine:
         self.c.x("update orders set refunded=refunded+?, status=case when refunded+?>=total*0.94 then 'refunded' else status end where id=?", p["amount"], p["amount"], p["order"])
         self.c.book("refund", -p["amount"], "%s#%s" % (p["order"], a["id"]))
         o = self.order(p["order"])
+        self.receipt(o, p["amount"], "refund%s" % a["id"])
         if r == "manual":
             self.c.log("orders", "critical", "עכשיו צריך לבצע את ההחזר (%.2f ₪, %s) אצל ספק הסליקה, עסקה %s" % (p["amount"], o["id"], o["txn"]), "order:" + o["id"])
             return "נרשם. ההחזר עצמו נעשה ידנית אצל ספק הסליקה"
         self.mail(o, "refund%s" % a["id"], "החזר על הזמנה %s" % o["id"], "ביצענו החזר של %.2f ₪ לאמצעי התשלום שלך. הזיכוי מופיע בדרך כלל בפירוט הקרוב." % p["amount"])
         return "הוחזרו %.2f ₪" % p["amount"]
+
+    def do_receipt(self, p, a, kind=None):
+        o, vat = self.order(p["order"]), self.c.config()["business"]["vat_status"] != "patur"
+        s = self.product_of(o["product"])
+        opt = next((x["label"] for x in s["options"] if x["id"] == o["option"]), "")
+        return self.need("receipts").doc(kind or ("invoice" if vat else "receipt"), o, ("%s, %s" % (s["name"], opt)).strip(", "), p["sum"], vat, "%s-%s" % (o["id"], p["key"]), self.c.get("doc:" + o["id"]))
+
+    def ok_receipt(self, p, a, r):
+        if r:
+            self.c.set("doc:" + p["order"], r[0])
+        return "מסמך מספר %s" % r[1] if r and r[1] else ""
+
+    def do_credit_note(self, p, a):
+        return self.do_receipt(p, a, "credit")
+
+    def ok_credit_note(self, p, a, r):
+        return "מסמך מספר %s" % r[1] if r and r[1] else ""
 
     def do_ad_launch(self, p, a):
         net = self.need("ads")
