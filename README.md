@@ -46,6 +46,6 @@ claude
 ## עוד
 
 - [איך המערכת עובדת וכללי הבטיחות](engine/README.md)
-- [דיווח על בעיית אבטחה](SECURITY.md)
+- [דיווח על תקלה או בעיית אבטחה](SECURITY.md)
 - בדיקות: `python3 -m unittest engine/test_engine.py`
 - רישיון MIT. הסקילים `ecom-*`, חוץ מ־`ecom-auto`, הם של Jake Schincariol.
