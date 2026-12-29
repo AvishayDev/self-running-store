@@ -1,0 +1,25 @@
+name: test
+on: [push, pull_request]
+permissions: {contents: read}
+jobs:
+  test:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, windows-latest, macos-latest]}}
+    runs-on: ${{ matrix.os }}
+    env: {PYTHONUTF8: "1"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.10"}
+      - run: python -m unittest engine/test_engine.py
+      - run: python engine/setup.py start --no-open
+      - run: python engine/setup.py status
+      - run: python engine/setup.py stop
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f engine/Dockerfile -t shop .
+      - run: |
+          docker run -d --name shop shop
+          for i in $(seq 20); do docker exec shop python3 engine/setup.py link && exit 0; sleep 1; done
+          docker logs shop; exit 1

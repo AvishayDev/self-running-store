@@ -1,0 +1,67 @@
+{
+  "store": {
+    "name": "",
+    "domain": "",
+    "currency": "ILS",
+    "markets": [
+      "IL"
+    ],
+    "returns_days": 14,
+    "email": ""
+  },
+  "business": {
+    "legal_name": "",
+    "id_number": "",
+    "address": "",
+    "phone": "",
+    "email": "",
+    "vat_status": "patur"
+  },
+  "fx": {
+    "usd_ils": 3.327,
+    "source": "https://boi.org.il/PublicApi/GetExchangeRates",
+    "date": "2026-12-28"
+  },
+  "niche": {
+    "keywords": [],
+    "price_band": [
+      20,
+      80
+    ],
+    "avoid": [
+      "supplement",
+      "medical",
+      "electric heating",
+      "weapon",
+      "baby",
+      "vape",
+      "adult"
+    ]
+  },
+  "budget": {
+    "monthly_cap": 500,
+    "sample_cap": 60
+  },
+  "pricing": {
+    "target_margin_pct": 50,
+    "payment_fee_pct": 1.18,
+    "payment_fee_fixed": 2.95,
+    "charm": true,
+    "vat_pct": 18,
+    "_fee_note": "הערכה לפי Grow Light: 1% + 2.5 ש\"ח ל-3DS, בתוספת מע\"מ. לעדכן לפי ההסכם בפועל."
+  },
+  "ship": {
+    "supplier_lead_days": 3,
+    "transit_days": [
+      10,
+      21
+    ],
+    "late_after_days": 28,
+    "free_shipping_over": 0
+  },
+  "growth": {
+    "posthog_key": "",
+    "posthog_project": "",
+    "posthog_host": "https://eu.posthog.com"
+  }
+}

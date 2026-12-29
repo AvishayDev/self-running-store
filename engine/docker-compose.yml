@@ -1,0 +1,15 @@
+# engine/setup.py deploy does all of this. By hand: put DOMAIN=myshop.com in engine/.env, then
+#   docker compose -f engine/docker-compose.yml up -d --build
+services:
+  shop:
+    build: {context: .., dockerfile: engine/Dockerfile}
+    restart: unless-stopped
+    volumes: ["shop:/data"]
+    environment: ["PUBLIC_URL=https://${DOMAIN}"]
+  web:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${DOMAIN:?צריך לכתוב DOMAIN} --to shop:8080
+    volumes: ["caddy:/data"]
+volumes: {shop: {}, caddy: {}}
