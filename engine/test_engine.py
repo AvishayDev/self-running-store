@@ -393,7 +393,36 @@ class Server(Base):
         self.assertEqual(self.req("/hook/payplus", {"transaction_type": "Charge"})[0], 400)
 
 
+class Look(unittest.TestCase):
+    """Every store gets readable colours and a stage that can not be broken by what a model wrote."""
+    OK = {"materials": {"a": {"kind": "plastic", "color": "#ff8800"}}, "layers": [{"label": "גוף", "parts": [{"shape": "box", "size": [3, 1, 2], "mat": "a", "onload": "x"}]}]}
+
+    def test_colours_always_readable(self):
+        L = agents.LOOK
+        themes = list(L.LOOKS) + list(L.OLD) + [None, {}, {"coral": "#ff7a59", "ink": "#3a0f1e", "blush": "#ffe3da", "sun": "#ffd166"}, {"deep": "#ffffff", "paper": "#ffffff", "accent": "#ffffff"}, {"deep": "red;}", "accent": "#000000"}]
+        for t in themes:
+            p = L.palette(t, "חנות")
+            self.assertGreaterEqual(L.contrast(p["deep"], p["paper"]), 7, t)
+            self.assertGreaterEqual(L.contrast(p["accent"], p["deep"]), 4.5, t)
+            self.assertGreaterEqual(L.contrast(p["accentink"], p["paper"]), 4.5, t)
+        self.assertEqual(set(agents.THEMES), set(L.LOOKS))
+
+    def test_model_is_cleaned(self):
+        L = agents.LOOK
+        self.assertNotIn("onload", L.clean_model("הנה: " + json.dumps(self.OK))["layers"][0]["parts"][0])
+        part = lambda **k: {**self.OK, "layers": [{"label": "x", "parts": [{"shape": "box", "size": [1, 1, 1], "mat": "a", **k}]}]}
+        for bad in ("", "{}", "[]", part(shape="img"), part(size=[1, 1]), part(size=[0, 1, 1]), part(at=[1, 2, "x"]), part(mat="b"), part(at=[float("inf"), 0, 0]), part(repeat=5), {**self.OK, "layers": []}, {**self.OK, "layers": self.OK["layers"] * 13}):
+            self.assertRaises(L.Bad, L.clean_model, bad)
+
+    def test_demo_products_and_example(self):
+        for f in ("engine/demo/mat.json", "engine/demo/lick.json", ".claude/skills/ecom-auto/watch.model.json"):
+            with open(os.path.join(core.ROOT, f), encoding="utf-8") as h:
+                d = json.load(h)
+            self.assertGreaterEqual(len(agents.LOOK.clean_model(d.get("model", d))["layers"]), 3, f)
+
+
 class Start(unittest.TestCase):
+    MODEL = json.dumps({"materials": {"a": {"kind": "plastic"}}, "layers": [{"label": "קליפס", "parts": [{"shape": "box", "size": [3, 1, 2], "mat": "a"}]}]})
     def test_empty_start_builds_a_shop(self):
         d = tempfile.mkdtemp()
         c = Core(d)
@@ -414,7 +443,7 @@ class Start(unittest.TestCase):
                 return {"usd": 3.0 * n + 2, "stock": 900, "ship": "X", "days": ""}
         real, ask = connect.get, brain.ask
         connect.get = lambda c, w: Sup() if w == "supplier" else None
-        brain.ask = lambda c, t, d, f: {k: "sky" if k == "theme" else "all" if k == "months" else "טקסט קצר" for k in f}
+        brain.ask = lambda c, t, d, f: {k: "midnight" if k == "theme" else self.MODEL if k == "model" else "all" if k == "months" else "טקסט קצר" for k in f}
         try:
             e.run_job("founder")
             a = c.one("select * from actions where kind='store_open'")
@@ -424,7 +453,12 @@ class Start(unittest.TestCase):
         finally:
             connect.get, brain.ask = real, ask
         self.assertEqual((c.product()["id"], c.config()["store"]["name"]), ("p1", "סדר"))
-        self.assertIn("סדר", e.page("0" * 32)[0])
+        page = e.page("0" * 32)[0]
+        self.assertIn("סדר", page)
+        self.assertEqual(c.product()["model"]["layers"][0]["label"], "קליפס")  # written by the model, cleaned by code
+        self.assertIn('id="model"', page)
+        with open(os.path.join(e.site, "style.css"), encoding="utf-8") as f:
+            self.assertIn("--deep:#0a1630", f.read())
         self.assertTrue(e.blockers())
         shutil.rmtree(d, ignore_errors=os.name == "nt")
 

@@ -1,5 +1,5 @@
 """One process: the shop, the control room and the engine.   python3 engine/server.py [--demo] [--port 8080] [--data DIR]"""
-import argparse, base64, hashlib, hmac, json, mimetypes, os, re, secrets, sys, threading, time, traceback, urllib.parse
+import argparse, base64, functools, gzip, hashlib, hmac, json, mimetypes, os, re, secrets, sys, threading, time, traceback, urllib.parse
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -13,6 +13,9 @@ CHOICES = {"payments": ["off", "payplus", "links"], "supplier": ["manual", "cj"]
            "brain": ["none", "anthropic", "openai", "claude_cli"]}
 NEEDS = {"payplus": ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY", "PAYPLUS_PAGE_UID"], "payplus_docs": ["PAYPLUS_API_KEY", "PAYPLUS_SECRET_KEY"], "morning": ["MORNING_CLIENT_ID", "MORNING_CLIENT_SECRET"], "cj": ["CJ_API_KEY"], "imap": ["MAIL_USER", "MAIL_PASSWORD"], "meta": ["META_TOKEN", "META_AD_ACCOUNT", "META_PAGE_ID"],
          "uploadpost": ["UPLOAD_POST_API_KEY", "UPLOAD_POST_USER"], "anthropic": ["ANTHROPIC_API_KEY"], "openai": ["OPENAI_API_KEY"], "telegram": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"]}
+
+TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".glb": "model/gltf-binary"}  # not left to the machine's registry
+squeeze = functools.lru_cache(24)(lambda body: gzip.compress(body, 6, mtime=0))
 
 
 class App:
@@ -126,7 +129,7 @@ class App:
         vs = c.q("select * from variants where product=? order by id desc limit 12", p["id"]) if p else []
         for v in vs:
             v["views"], v["sold"] = self.e.variant_stats(v)
-        return {"demo": c.demo, "speed": self.speed, "now": now, "running": c.get("running"), "store": cfg["store"]["name"], "product": p and {k: p.get(k) for k in ("id", "name", "options", "supplier", "facts_verified", "images", "creatives")},
+        return {"demo": c.demo, "speed": self.speed, "now": now, "running": c.get("running"), "store": cfg["store"]["name"], "product": p and {k: p.get(k) for k in ("id", "name", "options", "supplier", "facts_verified", "images", "creatives", "stage")} | {"has_model": bool(p.get("model") or p.get("model_file"))}, "looks": agents.THEMES, "look": (cfg.get("theme") or {}).get("look"),
                 "week": period(7, 0), "prev": period(14, 7), "cash": c.cash(), "days": [{"day": k, **{a: round(b) for a, b in v.items()}} for k, v in days.items()],
                 "actions": acts, "log": self.logs({}), "orders": c.q("select * from orders where status!='abandoned' order by ts desc limit 80"),
                 "messages": c.q("select * from messages order by id desc limit 40"), "ads": ads, "posts": c.q("select * from posts order by id desc limit 12"), "variants": vs,
@@ -262,11 +265,30 @@ class App:
                 raise Refused("המודל לא הפיק דף תקין. לנסות שוב, או להוסיף פרטים על המוצר")
             e.offer(new)
             return {"msg": "הדף נכתב ומחכה לאישור שלך"}
+        elif name == "look":  # how the site looks: a palette, and what stands on its stage
+            p, cfg = c.product(), c.config()
+            if not p or b.get("look") not in agents.THEMES or b.get("stage") not in ("model", "photos", "off"):
+                raise Refused("צריך חנות פעילה, ערכת עיצוב מהרשימה ומה להציג")
+            cfg["theme"], p["stage"] = {"look": b["look"]}, b["stage"]
+            c.save_store("config.json", cfg)
+            c.save_store("product.json", p)
+            e.rebuild()
+            c.log("owner", "info", "עיצוב האתר עודכן")
         elif name == "image":
             p, raw = c.product(), base64.b64decode(b["data"], validate=True)
+            if p and raw[:4] == b"glTF" and len(raw) <= 8_000_000:
+                fn = "%s-%s.glb" % (re.sub(r"[^\w-]", "", p["id"]), hashlib.sha1(raw).hexdigest()[:8])
+                os.makedirs(os.path.join(c.dir, "creatives"), exist_ok=True)
+                with open(os.path.join(c.dir, "creatives", fn), "wb") as f:
+                    f.write(raw)
+                p["model_file"], p["stage"] = "/creative/" + fn, "model"
+                c.save_store("product.json", p)
+                e.rebuild()
+                c.log("owner", "info", "מודל תלת־ממד חדש נוסף לאתר")
+                return {"msg": "המודל באתר. כדאי לפתוח את האתר ולבדוק איך הוא נראה"}
             ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png" if raw[:4] == b"\x89PNG" else None
             if not p or not ext or len(raw) > 8_000_000:
-                raise Refused("צריך תמונת JPG או PNG עד 8 מגה, ומוצר פעיל")
+                raise Refused("צריך תמונת JPG או PNG, או מודל GLB, עד 8 מגה, ומוצר פעיל")
             fn = "%s-%s%s" % (re.sub(r"[^\w-]", "", p["id"]), hashlib.sha1(raw).hexdigest()[:8], ext)
             os.makedirs(os.path.join(c.dir, "creatives"), exist_ok=True)
             with open(os.path.join(c.dir, "creatives", fn), "wb") as f:
@@ -358,8 +380,12 @@ class Web(BaseHTTPRequestHandler):
         if not isinstance(body, (bytes, str)):
             body = json.dumps(body, ensure_ascii=False)
         body = body.encode() if isinstance(body, str) else body
+        head = list(head)
+        if len(body) > 1400 and not self.path.startswith("/admin") and re.match(r"text/|application/json|image/svg", ctype) and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = squeeze(body)
+            head += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
         self.send_response(code)
-        for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "same-origin")] + list(head):
+        for k, v in [("Content-Type", ctype), ("Content-Length", str(len(body))), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "same-origin")] + head:
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -370,7 +396,7 @@ class Web(BaseHTTPRequestHandler):
         if not p.startswith(os.path.realpath(base) + os.sep) or not os.path.isfile(p):
             return self.out(404, "לא נמצא", "text/plain; charset=utf-8")
         with open(p, "rb") as f:
-            t = mimetypes.guess_type(p)[0] or "application/octet-stream"
+            t = TYPES.get(os.path.splitext(p)[1]) or mimetypes.guess_type(p)[0] or "application/octet-stream"
             self.out(200, f.read(), t + ("; charset=utf-8" if t.startswith("text/") else ""), [("Cache-Control", cache)])
 
     def safe(self, fn):
@@ -435,7 +461,7 @@ class Web(BaseHTTPRequestHandler):
             n = os.path.basename(path)
             self.file(os.path.dirname(a.c.image(n)), n)
         else:
-            self.file(a.e.site, urllib.parse.unquote(path.lstrip("/")))
+            self.file(a.e.site, urllib.parse.unquote(path.lstrip("/")), *(["public, max-age=31536000, immutable"] if "v" in q else []))
 
     def body(self, cap=100_000):
         n = int(self.headers.get("Content-Length") or 0)

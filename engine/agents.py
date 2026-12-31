@@ -9,9 +9,9 @@ launch = importlib.util.module_from_spec(_s)
 _s.loader.exec_module(launch)
 
 DAY, HOUR = 86400, 3600
-THEMES = {n: dict(zip(("coral", "ink", "blush", "sun"), v.split())) for n, v in {
-    "coral": "#ff7a59 #3a0f1e #ffe3da #ffd166", "mint": "#5fd0a5 #0e2f26 #dcf5ea #ffe08a", "sky": "#7cc4ff #0d2440 #e0f1ff #ffd36b",
-    "lilac": "#c3a6ff #24123f #efe7ff #ffd166", "lime": "#c5e84a #1f2a0a #f0f8d0 #ff9d5c"}.items()}
+LOOK = launch.look
+THEMES = {"emerald": "ירוק עמוק וזהב, יוקרה קלאסית", "midnight": "כחול לילה, טכנולוגי ונקי", "ember": "חום־אדום וכתום, חמים וביתי", "plum": "סגול כהה, טיפוח ומתנות",
+          "graphite": "שחור וכתום, ספורט וכלים", "olive": "ירוק זית וליים, חוץ וטבע", "ocean": "טורקיז כהה, רענן ומים", "rose": "ורוד ובורדו, עדין ומשפחתי"}
 PAID = "('paid','ordered','shipped','delivered','refunded')"
 INTENTS = [("damaged", r"פגום|שבור|קרוע|נקרע|לא עובד|התפרק|מוצר אחר|טעות במוצר|לא מה שהזמנתי|damaged|broken"),
            ("cancel", r"לבטל|ביטול|החזר|זיכוי|להחזיר|מתחרט|refund|cancel"),
@@ -425,7 +425,7 @@ class Engine:
             return
         if self.c.one("select 1 from actions where kind='site_copy' and status in('pending','approved','running')") or self.blockers():
             return
-        idea = self.fresh("headlines", "site_copy", "כתוב כותרת ראשית ותת-כותרת חדשות לדף המוצר, בזווית אחרת.", {"headline": "עד 60 תווים", "subhead": "עד 140 תווים"}, (70, 170))
+        idea = self.fresh("headlines", "site_copy", "כתוב כותרת ראשית ותת-כותרת חדשות לדף המוצר, בזווית אחרת. הכותרת מופיעה ענקית.", {"headline": "2 עד 5 מילים, עד 28 תווים", "subhead": "עד 140 תווים"}, (70, 170))
         if idea:
             i, (h, s) = idea
             self.c.propose("site_copy", "ניסוי כותרת: \"%s\"" % h, "חצי מהמבקרים יראו אותה. היא תישאר רק אם תמכור יותר.", {"headline": h, "subhead": s, "product": p["id"]}, 0, "copy:%s:%d" % (p["id"], i), "experiments")
@@ -577,11 +577,11 @@ class Engine:
     def write_up(self, pid, name, variant, s, imgs, why=""):
         """The model writes the page; prices come from the cost formula, and every text passes the claims filter."""
         cfg = self.c.config()
-        F = {"brand": "שם קצר ומקורי לחנות בעברית, לא שם של מותג קיים", "theme": "הצבע שמתאים, אחד מתוך: " + ", ".join(THEMES), "months": "מספרי החודשים שבהם המוצר רלוונטי, בפסיקים, או all",
-             "name": "שם המוצר בעברית", "headline": "כותרת עד 60 תווים", "subhead": "עד 140 תווים", "how_title": "כותרת איך זה עובד", "how_note": "הסתייגות כנה אחת", "use_title": "כותרת שימושים"}
+        F = {"brand": "שם קצר ומקורי לחנות בעברית, לא שם של מותג קיים", "theme": "העיצוב שמתאים למוצר. להחזיר רק את השם באנגלית: " + "; ".join("%s (%s)" % x for x in THEMES.items()), "months": "מספרי החודשים שבהם המוצר רלוונטי, בפסיקים, או all",
+             "name": "שם המוצר בעברית", "headline": "כותרת ענקית למסך הפתיחה: 2 עד 4 מילים, עד 24 תווים", "subhead": "משפט אחד, עד 110 תווים", "how_title": "כותרת איך זה עובד", "how_note": "הסתייגות כנה אחת", "use_title": "כותרת שימושים, עד 24 תווים"}
         for k, n, txt in (("how", 3, "איך זה עובד"), ("use", 4, "שימוש"), ("ad", 3, "מודעה"), ("faq", 3, "שאלה נפוצה")):
             for i in range(1, n + 1):
-                F["%s%d_t" % (k, i)], F["%s%d_b" % (k, i)] = txt + ": כותרת", txt + ": טקסט, עד 180 תווים"
+                F["%s%d_t" % (k, i)], F["%s%d_b" % (k, i)] = txt + (": כותרת, עד 20 תווים" if k in ("how", "use") else ": כותרת"), txt + ": טקסט, עד 180 תווים"
         t = brain.ask(self.c, "כתוב דף מוצר מלא בעברית. רק עובדות שמופיעות בנתונים. אל תמציא מידות, חומרים או תוצאות.", {"name": name, "variant": variant}, F)
         t = t and {k: brain.clean(z, 220) for k, z in t.items()}
         if not t or not all(t.values()):
@@ -593,12 +593,32 @@ class Engine:
             need = ((s["unit_usd"] * i + s["ship_usd_est"]) * cfg["fx"]["usd_ils"] + pr["payment_fee_fixed"]) / (1 - pr["target_margin_pct"] / 100 - pr["payment_fee_pct"] / 100)
             opts.append({"id": oid, "units": i, "price": max(49 + 30 * (i - 1), int(need // 10 * 10 + 9)), "label": label, "payment_link": ""})
         pair = lambda k, n: [[t["%s%d_t" % (k, i)], t["%s%d_b" % (k, i)]] for i in range(1, n + 1)]
-        return {"id": pid, "name": t["name"], "brand": t["brand"], "theme": t["theme"], "season": months, "price": opts[0]["price"], "cost": round((s["unit_usd"] + s["ship_usd_est"]) * cfg["fx"]["usd_ils"], 2), "ship_per_unit": 0,
+        model = self.sculpt(name, variant, t["name"])
+        return {"id": pid, "name": t["name"], "brand": t["brand"], "theme": t["theme"], **({"model": model} if model else {}), "season": months, "price": opts[0]["price"], "cost": round((s["unit_usd"] + s["ship_usd_est"]) * cfg["fx"]["usd_ils"], 2), "ship_per_unit": 0,
                 "supplier": s, "facts_verified": False, "sample_received": False, "options": opts, "default_option": "two", "creatives": imgs,
                 "images": {k: "/creative/" + imgs[i % len(imgs)] for i, k in enumerate(("hero", "layers", "cat"))} if imgs else {},
                 "why": why + "." if why else "", "bank": {"ads": pair("ad", 3), "headlines": [], "posts": []},
                 "copy": {**{k: t[k] for k in ("headline", "subhead", "how_title", "how_note", "use_title")}, "how": pair("how", 3), "uses": pair("use", 4),
                          "specs": [["דגם", brain.clean(variant, 80) or "לפי עמוד הספק"]], "faq": [{"q": a, "a": b} for a, b in pair("faq", 3)]}}
+
+    def sculpt(self, name, variant, hebrew):
+        """The 3D product for the page. One chance to fix a mistake; without a model the page puts the photos on the stage."""
+        with open(os.path.join(launch.HERE, "model-guide.md"), encoding="utf-8") as f:
+            task = "בנה מודל תלת־ממד של המוצר לפי המדריך. רק חלקים שסביר שיש במוצר הזה.\n\n" + f.read()
+        wrong = ""
+        for _ in range(2):
+            t = brain.ask(self.c, task + wrong, {"name": name, "variant": variant, "hebrew": hebrew}, {"model": "אובייקט ה-JSON של המודל, כטקסט, בלי הסברים"})
+            if not t:
+                return None
+            try:
+                m = LOOK.clean_model(t["model"])
+                for l in m["layers"]:
+                    l["label"] = brain.clean(l["label"], 28) or ""
+                return m
+            except LOOK.Bad as e:
+                wrong = "\n\nהניסיון הקודם נפסל: %s. תקן והחזר את המודל המלא." % str(e)[:200]
+        self.c.log("market", "info", "לא נבנה מודל תלת־ממד למוצר. הבמה באתר תציג את התמונות")
+        return None
 
     def fetch_images(self, pid, urls):
         out, d = [], os.path.join(self.c.dir, "creatives")
@@ -827,7 +847,7 @@ class Engine:
             raise Refused("כבר יש חנות פעילה")
         cfg, new = self.c.config(), {**p["product"], "facts_verified": True, "brand": p["brand"]}
         cfg["store"]["name"] = p["brand"][:40]
-        cfg["theme"] = THEMES.get(new.get("theme")) or cfg.get("theme") or {}
+        cfg["theme"] = {"look": new["theme"]} if new.get("theme") in THEMES else cfg.get("theme") or {}
         self.c.save_store("config.json", cfg)
         self.save_product(new, "live")
         self.c.save_store("product.json", new)
