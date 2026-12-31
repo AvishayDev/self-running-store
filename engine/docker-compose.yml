@@ -2,7 +2,7 @@
 #   docker compose -f engine/docker-compose.yml up -d --build
 services:
   shop:
-    build: {context: .., dockerfile: engine/Dockerfile}
+    build: {context: .., dockerfile: engine/Dockerfile, args: {STUDIO: "${STUDIO:-0}"}}  # STUDIO=1 adds Blender: 4 GB of memory or more
     restart: unless-stopped
     volumes: ["shop:/data"]
     environment: ["PUBLIC_URL=https://${DOMAIN}"]

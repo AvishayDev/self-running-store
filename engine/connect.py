@@ -16,6 +16,13 @@ def get(core, what):
     return cls(core) if cls else None
 
 
+def supplier_for(core, s):
+    """Who fulfils this product. The owner's own stock, or a supplier we have no API for, is always a request to a person."""
+    if s.get("own") or (core.get("connectors")["supplier"] == "cj" and not s.get("cj_vid")):
+        return Manual(core)
+    return get(core, "supplier")
+
+
 # ---------- payments ----------
 class PayPlus:
     """docs.payplus.co.il: PaymentPages/generateLink, Transactions/RefundByTransactionUID, signed callback."""

@@ -20,6 +20,9 @@ button) for YOUR brand. It never fetches their site. It only reads your own
 files, and `sweep` proves the result shares no text, name, logo or photos
 with the stores you studied.
 
+For a Hebrew store, or when the user wants the 3D design, use `ecom-auto`: this
+skill builds a simpler page.
+
 `${CLAUDE_SKILL_DIR}` below is this skill's folder (where this SKILL.md lives).
 
 ```bash

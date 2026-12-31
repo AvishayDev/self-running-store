@@ -6,7 +6,8 @@
   status [--demo] [--server]                 what is still missing
   fill                                       save details from JSON on stdin: business, url, limits, market, ids. Never keys or passwords
   tunnel                                     a temporary public address, for a look from outside (needs cloudflared)
-  deploy --to root@1.2.3.4 --domain shop.com [--install-docker] [--with-data]
+  studio                                     put Blender here, so products are rendered and compared to their photos (free, about 1 GB)
+  deploy --to root@1.2.3.4 --domain shop.com [--install-docker] [--with-data] [--studio]
   stop [--demo]
 
 Every install makes its own password, keys and data. Nothing here prints a secret except the one-time link."""
@@ -219,6 +220,10 @@ def package():
     return buf.getvalue()
 
 
+def cmd_studio(a):
+    raise SystemExit(subprocess.call([sys.executable, os.path.join(ROOT, ".claude", "skills", "ecom-auto", "studio.py"), "setup"]))
+
+
 def cmd_deploy(a):
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*@[A-Za-z0-9][A-Za-z0-9.-]*", a.to) or not re.fullmatch(r"([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", a.domain):
         die("הפורמט הוא --to root@1.2.3.4 --domain myshop.com")
@@ -242,7 +247,7 @@ def cmd_deploy(a):
     if want != got:
         die("הדומיין עוד לא מפנה לשרת. אצל מי שמכר את הדומיין מוסיפים רשומת A: שם @, ערך %s. עכשיו הוא מפנה אל: %s" % (want, got or "שום מקום"))
     print("מעביר קבצים...", flush=True)
-    if ssh(a.to, "mkdir -p {0} && rm -rf {0}/engine {0}/.claude && tar xz -C {0} && echo DOMAIN={1} > {0}/engine/.env".format(FOLDER, a.domain), package())[0]:
+    if ssh(a.to, "mkdir -p {0} && rm -rf {0}/engine {0}/.claude && tar xz -C {0} && printf 'DOMAIN={1}\\nSTUDIO={2}\\n' > {0}/engine/.env".format(FOLDER, a.domain, int(a.studio)), package())[0]:
         die("העברת הקבצים נכשלה")
     up = "cd %s && %s " % (FOLDER, COMPOSE)
     print("בונה ומפעיל, זה לוקח כמה דקות בפעם הראשונה...", flush=True)
@@ -284,8 +289,8 @@ def main():
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["check", "start", "link", "status", "fill", "tunnel", "deploy", "stop"])
-    for f in ("demo", "no-open", "server", "install-docker", "with-data"):
+    ap.add_argument("cmd", choices=["check", "start", "link", "status", "fill", "tunnel", "studio", "deploy", "stop"])
+    for f in ("demo", "no-open", "server", "install-docker", "with-data", "studio"):
         ap.add_argument("--" + f, action="store_true")
     ap.add_argument("--to", default="")
     ap.add_argument("--domain", default="")

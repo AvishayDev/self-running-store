@@ -38,6 +38,7 @@ class Base(unittest.TestCase):
         with open(os.path.join(core.ROOT, "engine", "demo", "mat.json"), encoding="utf-8") as f:
             p = json.load(f)
         p.update(facts_verified=True)
+        p["supplier"]["cj_vid"] = "v1"
         self.c.save_store("product.json", p)
         cfg = self.c.config()
         cfg["store"]["name"] = "בדיקה"
@@ -393,7 +394,36 @@ class Server(Base):
         self.assertEqual(self.req("/hook/payplus", {"transaction_type": "Charge"})[0], 400)
 
 
+class Look(unittest.TestCase):
+    """Every store gets readable colours and a stage that can not be broken by what a model wrote."""
+    OK = {"materials": {"a": {"kind": "plastic", "color": "#ff8800"}}, "layers": [{"label": "גוף", "parts": [{"shape": "box", "size": [3, 1, 2], "mat": "a", "onload": "x"}]}]}
+
+    def test_colours_always_readable(self):
+        L = agents.LOOK
+        themes = list(L.LOOKS) + list(L.OLD) + [None, {}, {"coral": "#ff7a59", "ink": "#3a0f1e", "blush": "#ffe3da", "sun": "#ffd166"}, {"deep": "#ffffff", "paper": "#ffffff", "accent": "#ffffff"}, {"deep": "red;}", "accent": "#000000"}]
+        for t in themes:
+            p = L.palette(t, "חנות")
+            self.assertGreaterEqual(L.contrast(p["deep"], p["paper"]), 7, t)
+            self.assertGreaterEqual(L.contrast(p["accent"], p["deep"]), 4.5, t)
+            self.assertGreaterEqual(L.contrast(p["accentink"], p["paper"]), 4.5, t)
+        self.assertEqual(set(agents.THEMES), set(L.LOOKS))
+
+    def test_model_is_cleaned(self):
+        L = agents.LOOK
+        self.assertNotIn("onload", L.clean_model("הנה: " + json.dumps(self.OK))["layers"][0]["parts"][0])
+        part = lambda **k: {**self.OK, "layers": [{"label": "x", "parts": [{"shape": "box", "size": [1, 1, 1], "mat": "a", **k}]}]}
+        for bad in ("", "{}", "[]", part(shape="img"), part(size=[1, 1]), part(size=[0, 1, 1]), part(at=[1, 2, "x"]), part(mat="b"), part(at=[float("inf"), 0, 0]), part(repeat=5), {**self.OK, "layers": []}, {**self.OK, "layers": self.OK["layers"] * 13}):
+            self.assertRaises(L.Bad, L.clean_model, bad)
+
+    def test_demo_products_and_example(self):
+        for f in ("engine/demo/mat.json", "engine/demo/lick.json", ".claude/skills/ecom-auto/watch.model.json"):
+            with open(os.path.join(core.ROOT, f), encoding="utf-8") as h:
+                d = json.load(h)
+            self.assertGreaterEqual(len(agents.LOOK.clean_model(d.get("model", d))["layers"]), 3, f)
+
+
 class Start(unittest.TestCase):
+    MODEL = json.dumps({"materials": {"a": {"kind": "plastic"}}, "layers": [{"label": "קליפס", "parts": [{"shape": "box", "size": [3, 1, 2], "mat": "a"}]}]})
     def test_empty_start_builds_a_shop(self):
         d = tempfile.mkdtemp()
         c = Core(d)
@@ -414,7 +444,7 @@ class Start(unittest.TestCase):
                 return {"usd": 3.0 * n + 2, "stock": 900, "ship": "X", "days": ""}
         real, ask = connect.get, brain.ask
         connect.get = lambda c, w: Sup() if w == "supplier" else None
-        brain.ask = lambda c, t, d, f: {k: "sky" if k == "theme" else "all" if k == "months" else "טקסט קצר" for k in f}
+        brain.ask = lambda c, t, d, f, images=(): {k: "midnight" if k == "theme" else self.MODEL if k == "model" else "all" if k == "months" else "טקסט קצר" for k in f}
         try:
             e.run_job("founder")
             a = c.one("select * from actions where kind='store_open'")
@@ -424,9 +454,92 @@ class Start(unittest.TestCase):
         finally:
             connect.get, brain.ask = real, ask
         self.assertEqual((c.product()["id"], c.config()["store"]["name"]), ("p1", "סדר"))
-        self.assertIn("סדר", e.page("0" * 32)[0])
+        page = e.page("0" * 32)[0]
+        self.assertIn("סדר", page)
+        self.assertEqual(c.product()["model"]["layers"][0]["label"], "קליפס")  # written by the model, cleaned by code
+        self.assertIn('id="model"', page)
+        with open(os.path.join(e.site, "style.css"), encoding="utf-8") as f:
+            self.assertIn("--deep:#0a1630", f.read())
         self.assertTrue(e.blockers())
         shutil.rmtree(d, ignore_errors=os.name == "nt")
+
+
+class Bring(Base):
+    """The owner brings a product: a link, pictures, or stock at home."""
+    JPG = b"\xff\xd8\xff" + b"0" * 50
+
+    def setUp(self):
+        super().setUp()
+        self.c.x("delete from products")
+        os.unlink(os.path.join(self.c.store, "product.json"))
+        self.c.set("connectors", {**self.c.get("connectors"), "brain": "anthropic"})
+        self.asked, self.score, self.keep = [], "9", (brain.ask, agents.studio.command, self.e.stills)
+
+        def ask(c, task, data, fields, images=()):
+            self.asked.append((set(fields), len(images)))
+            return {k: "emerald" if k == "theme" else Start.MODEL if k == "model" else self.score if k == "score" else "none" if k in ("marks", "fixes") else "all" if k == "months" else "טקסט קצר" for k in fields}
+        brain.ask, agents.studio.command, self.e.stills = ask, lambda: ["blender"], lambda m, t: [("image/jpeg", "eA==")] * 3
+
+    def tearDown(self):
+        brain.ask, agents.studio.command, _ = self.keep
+        super().tearDown()
+
+    def test_pictures_become_a_store_shipped_from_israel(self):
+        self.e.own_product({"name": "מנורה", "usd": "37", "ship": "18.5", "money": "ILS", "own": "1"}, [self.JPG])
+        self.assertEqual([n for f, n in self.asked if "what" in f or "model" in f], [1, 1])  # the model saw the picture before it built
+        a = self.act("store_open")
+        p = json.loads(a["payload"])["product"]
+        fx = self.c.config()["fx"]["usd_ils"]
+        self.assertAlmostEqual(p["supplier"]["unit_usd"], 37 / fx, 1)
+        self.assertEqual(p["creatives"], [])  # not ticked: the picture is never published
+        self.ok("store_open", brand="אור", checked="1")
+        page = self.e.page("0" * 32)[0]
+        self.assertIn("נשלח מישראל", page)
+        self.assertNotIn('מחו"ל', page)
+        self.assertIn("1 עד 5 ימי עסקים", page)
+        self.assertTrue(agents.connect.supplier_for(self.c, p["supplier"]).manual)  # never ordered from CJ
+
+    def test_a_model_that_does_not_look_like_it_is_not_used(self):
+        self.score = "3"
+        with self.assertRaises(Refused):
+            self.e.own_product({"name": "מנורה", "usd": "10"}, [self.JPG])
+        self.e.own_product({"name": "מנורה", "usd": "10", "rights": "1"}, [self.JPG])
+        p = json.loads(self.act("store_open")["payload"])["product"]
+        self.assertNotIn("model", p)
+        self.assertEqual(len(p["creatives"]), 1)
+
+    def test_refuses_without_what_it_needs(self):
+        for b, photos in (({"name": "x", "usd": "5"}, []), ({"usd": "5"}, [self.JPG]), ({"name": "x"}, [self.JPG]), ({"name": "x", "usd": "5"}, [b"GIF89a"])):
+            self.assertRaises(Refused, self.e.own_product, b, photos)
+        self.assertIsNone(self.act("store_open"))
+
+    def test_slow_work_runs_one_at_a_time_and_never_breaks_the_store(self):
+        gate = agents.threading.Event()
+        t = self.e.aside("א", lambda: (gate.wait(5), 1 / 0))
+        self.assertRaises(Refused, self.e.aside, "ב", lambda: 0)
+        gate.set()
+        t.join(5)
+        self.assertEqual(self.e.busy, "")
+
+    def test_reading_pages(self):
+        P = agents.product_page
+        for bad in ("http://example.com/", "https://127.0.0.1/", "https://localhost/", "https://[::1]/", "https://169.254.169.254/x", "https://10.0.0.1/", "file:///etc/passwd", "https://u@example.com/"):
+            self.assertRaises(P.Unreadable, P.safe, bad)
+        page = """<script type="application/ld+json">{"@graph":[{"@type":"Product","name":"Lamp &amp; Co","description":"<b>Glass</b>","image":["/a.jpg"],"offers":{"price":"12.50","priceCurrency":"USD"}}]}</script>"""
+        r = P.parse(page, "https://shop.example/x")
+        self.assertEqual((r["name"], r["text"], r["images"], r["price"], r["currency"]), ("Lamp & Co", "Glass", ["https://shop.example/a.jpg"], 12.5, "USD"))
+
+    def test_film_is_used_only_for_its_own_model(self):
+        L, d = agents.LOOK, self.dir
+        m = L.clean_model(Start.MODEL)
+        for x in ("film", "film/s"):
+            os.makedirs(os.path.join(d, x))
+            open(os.path.join(d, x, "000.webp"), "w").close()
+        man = {"model": L.fingerprint(m), "counts": [1], "frames": [[0, 0, 1, 1, 1]], "boxes": []}
+        with open(os.path.join(d, "film", "film.json"), "w") as f:
+            json.dump(man, f)
+        self.assertIn("film", L.model_for(d, {"model": m}))
+        self.assertNotIn("film", L.model_for(d, {"model": {**m, "zoom": 2}}))
 
 
 if __name__ == "__main__":
