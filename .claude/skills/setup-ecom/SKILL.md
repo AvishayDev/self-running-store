@@ -70,7 +70,9 @@ Send only the fields they gave. `vat_status` is `patur` or `murshe`. Keys, token
 | mail, phone | A new mailbox; Telegram | Customer emails, and approval alerts |
 | ads | [Meta](https://business.facebook.com) | The key is a system user token with `ads_management` |
 | social | [Upload-Post](https://upload-post.com) | Optional |
-| store | | The proposal appears under עכשיו. Before they approve, they open the supplier page and check price, details and shipping |
+| store | | Two ways, ask which. **Find me one**: with CJ and an AI key it searches by itself. **I have a product**: in the החנות tab, a link, photos or both; tick the box if they hold the stock. AliExpress pages cannot be read automatically, so there they add photos and the price. It studies the photos and builds the site around that product. The proposal appears under עכשיו. Before they approve, they open the supplier page and check price, details and shipping |
+
+**Blender, optional and recommended.** `python3 engine/setup.py studio` installs it here (free, about 1 GB). The engine then compares the 3D product to its photos, renders the film the site plays and makes ad pictures. Without it the product is drawn live in the browser. On a small server skip it: let the render finish here, and `deploy --with-data` carries it over. A server with 4 GB of memory or more can render by itself: add `--studio` to `deploy`.
 
 These are recommendations, not partnerships: say so if asked, and support what they already use. If `warnings` or `failed_jobs` in `status` explain a problem, fix that first.
 

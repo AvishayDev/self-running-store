@@ -129,7 +129,7 @@ class App:
         vs = c.q("select * from variants where product=? order by id desc limit 12", p["id"]) if p else []
         for v in vs:
             v["views"], v["sold"] = self.e.variant_stats(v)
-        return {"demo": c.demo, "speed": self.speed, "now": now, "running": c.get("running"), "store": cfg["store"]["name"], "product": p and {k: p.get(k) for k in ("id", "name", "options", "supplier", "facts_verified", "images", "creatives", "stage")} | {"has_model": bool(p.get("model") or p.get("model_file"))}, "looks": agents.THEMES, "look": (cfg.get("theme") or {}).get("look"),
+        return {"busy": self.e.busy, "demo": c.demo, "speed": self.speed, "now": now, "running": c.get("running"), "store": cfg["store"]["name"], "product": p and {k: p.get(k) for k in ("id", "name", "options", "supplier", "facts_verified", "images", "creatives", "stage")} | {"has_model": bool(p.get("model") or p.get("model_file"))}, "looks": agents.THEMES, "look": (cfg.get("theme") or {}).get("look"),
                 "week": period(7, 0), "prev": period(14, 7), "cash": c.cash(), "days": [{"day": k, **{a: round(b) for a, b in v.items()}} for k, v in days.items()],
                 "actions": acts, "log": self.logs({}), "orders": c.q("select * from orders where status!='abandoned' order by ts desc limit 80"),
                 "messages": c.q("select * from messages order by id desc limit 40"), "ads": ads, "posts": c.q("select * from posts order by id desc limit 12"), "variants": vs,
@@ -256,15 +256,13 @@ class App:
         elif name == "product":  # the owner found a product; the model writes the page
             if c.get("connectors")["brain"] == "none":
                 raise Refused("כדי לכתוב דף מוצר צריך לחבר מודל AI")
-            if not re.fullmatch(r"https://\S{5,300}", str(b.get("url", ""))) or not 0 < float(b.get("usd") or 0) < 200 or not b.get("name"):
-                raise Refused("צריך שם, קישור לספק ומחיר בדולרים")
-            pid = "m" + hashlib.sha1(b["url"].encode()).hexdigest()[:10]
-            s = {"id": pid, "url": b["url"], "cj_vid": str(b.get("cj_vid", "")).strip(), "cj_logistic": "", "unit_usd": float(b["usd"]), "ship_usd_est": float(b.get("ship") or 0), "free_ship_over_usd": 1e9}
-            new = e.write_up(pid, str(b["name"])[:120], str(b.get("details", ""))[:600], s, [], "המוצר נבחר על ידך")
-            if not new:
-                raise Refused("המודל לא הפיק דף תקין. לנסות שוב, או להוסיף פרטים על המוצר")
-            e.offer(new)
-            return {"msg": "הדף נכתב ומחכה לאישור שלך"}
+            if b.get("url") and not re.fullmatch(r"https://\S{5,600}", str(b["url"]).strip()):
+                raise Refused("הקישור צריך להתחיל ב־https://")
+            photos = [base64.b64decode(x, validate=True) for x in (b.get("photos") or [])[:4]]
+            if not b.get("url") and not (photos and b.get("name")):
+                raise Refused("צריך קישור למוצר, או תמונות שלו ושם")
+            e.aside("ניתוח המוצר", lambda: e.own_product(b, photos))
+            return {"msg": "מנתחת את המוצר ובונה לו חנות. זה לוקח כמה דקות, והבקשה תופיע בלשונית עכשיו"}
         elif name == "look":  # how the site looks: a palette, and what stands on its stage
             p, cfg = c.product(), c.config()
             if not p or b.get("look") not in agents.THEMES or b.get("stage") not in ("model", "photos", "off"):
@@ -535,7 +533,7 @@ class Web(BaseHTTPRequestHandler):
             self.sign_in()
         elif path.startswith("/admin/api/"):
             self.need_login()
-            b = self.data(12_000_000 if path.endswith("/image") else 100_000)  # JSON plus a SameSite=Strict cookie: other sites can not send this
+            b = self.data(12_000_000 if path.endswith(("/image", "/product")) else 100_000)  # JSON plus a SameSite=Strict cookie: other sites can not send this
             r = a.op(path.rsplit("/", 1)[1], b)
             a.wake.set()
             self.out(200, r)

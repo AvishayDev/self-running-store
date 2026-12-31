@@ -1,12 +1,19 @@
 """The workers. Each job reads the state, decides by plain rules, and proposes actions. Only the handlers at the end touch the outside world."""
-import html, importlib.util, json, os, random, re, sqlite3, time, urllib.parse, urllib.request
+import hashlib, html, importlib.util, json, os, random, re, sqlite3, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 
 import brain, connect
 from core import ROOT, Refused, http
 
-_s = importlib.util.spec_from_file_location("launch", os.path.join(ROOT, ".claude", "skills", "ecom-auto", "launch.py"))
-launch = importlib.util.module_from_spec(_s)
-_s.loader.exec_module(launch)
+
+
+def tool(name):
+    s = importlib.util.spec_from_file_location(name, os.path.join(ROOT, ".claude", "skills", "ecom-auto", name + ".py"))
+    m = importlib.util.module_from_spec(s)
+    s.loader.exec_module(m)
+    return m
+
+
+launch, studio, product_page = tool("launch"), tool("studio"), tool("product_page")
 
 DAY, HOUR = 86400, 3600
 LOOK = launch.look
@@ -25,12 +32,12 @@ class Engine:
         core.handlers = {k: (getattr(self, "do_" + k, lambda p, a: None), getattr(self, "ok_" + k)) for k in __import__("core").POLICY}
         core.notifier = connect.telegram(core)
         self.site = os.path.join(core.store, "site")
-        self.index = ""
+        self.index, self.busy = "", ""  # busy: the slow work running beside the store, one at a time
         if core.product():
             self.rebuild()
         self.jobs = [("founder", 6 * HOUR, self.founder), ("orders", 300, self.orders), ("fulfil", 120, self.fulfil), ("tracking", 2 * HOUR, self.tracking), ("support", 120, self.support),
                      ("ads", HOUR, self.ads), ("content", 6 * HOUR, self.content), ("experiments", 3 * HOUR, self.experiments),
-                     ("market", DAY, self.market), ("finance", DAY, self.finance), ("health", 600, self.health)]
+                     ("market", DAY, self.market), ("finance", DAY, self.finance), ("film", HOUR, self.film), ("health", 600, self.health)]
 
     def tick(self):
         for name, every, fn in self.jobs:
@@ -52,6 +59,26 @@ class Engine:
             if self.c.once("job:%s:%s" % (name, msg[:60]), 0.25):
                 self.c.log(name, "warn", "העבודה נכשלה, תנסה שוב בסיבוב הבא. " + msg)
         self.c.x("insert into jobs values(?,?,?,?) on conflict(name) do update set last=excluded.last, ok=excluded.ok, msg=excluded.msg", name, self.c.now(), ok, msg)
+
+    def aside(self, what, fn):
+        """Slow work (reading a product, rendering) runs in its own thread, so orders and customers never wait for it."""
+        with self.c.lock:
+            if self.busy:
+                raise Refused("עכשיו רץ: %s. אפשר לנסות שוב כשזה יסתיים" % self.busy)
+            self.busy = what
+
+        def go():
+            try:
+                fn()
+            except (Refused, product_page.Unreadable) as e:
+                self.c.log("founder", "warn", "%s לא הושלם: %s" % (what, e))
+            except Exception as e:
+                self.c.log("founder", "warn", "%s נכשל: %s: %s" % (what, type(e).__name__, str(e)[:200]))
+            finally:
+                self.busy = ""
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        return t
 
     # ---------- store ----------
     def save_product(self, p, status, score=None, why=""):
@@ -149,9 +176,9 @@ class Engine:
             if cfg["business"]["vat_status"] != "patur":
                 self.c.book("vat", -amount * cfg["pricing"]["vat_pct"] / (100 + cfg["pricing"]["vat_pct"]), order)
             self.c.log("orders", "money", "התקבל תשלום: %.0f ₪, הזמנה %s" % (amount, order), "order:" + order)
-        ship = cfg["ship"]
-        self.mail(o, "paid", "הזמנה %s התקבלה" % order, "ההזמנה שלך התקבלה והתשלום עבר: %.0f ₪.\nהמשלוח מגיע מחו\"ל, בדרך כלל תוך %d עד %d ימים. נשלח מספר מעקב כשהחבילה תצא." % (
-            amount, ship["supplier_lead_days"] + ship["transit_days"][0], ship["supplier_lead_days"] + ship["transit_days"][1]))
+        p = self.product_of(o["product"])
+        self.mail(o, "paid", "הזמנה %s התקבלה" % order, "ההזמנה שלך התקבלה והתשלום עבר: %.0f ₪.\nהמשלוח %s, בדרך כלל תוך %d עד %d ימי עסקים. נשלח מספר מעקב כשהחבילה תצא." % (
+            amount, "יוצא מישראל" if launch.local(p) else "מגיע מחו\"ל", *launch.delivery(cfg, p)))
         self.receipt(self.order(order), amount)
         return True
 
@@ -183,7 +210,6 @@ class Engine:
         return self.c.one("select 1 from actions where kind='refund' and dedupe like ? and status in('pending','approved','running','unsure','done')", "refund:%s%%" % oid)
 
     def fulfil(self):
-        sup = connect.get(self.c, "supplier")
         fx = self.c.config()["fx"]["usd_ils"]
         for o in self.c.q("select * from orders where status='paid' and paid_at<?", self.c.now() - 1800):
             if self.refund_open(o["id"]):
@@ -193,6 +219,7 @@ class Engine:
             if self.c.one("select 1 from actions where dedupe=?", "supply:" + o["id"]):
                 continue
             s = self.product_of(o["product"])["supplier"]
+            own, sup = s.get("own"), connect.supplier_for(self.c, s)
             try:
                 q = sup.quote(s, o["units"])
             except Refused as e:
@@ -208,16 +235,17 @@ class Engine:
                 warn.append("ההזמנה תפסיד כסף במחיר הנוכחי של הספק")
             if self.c.cash() < cost:
                 warn.append("המזומן הפנוי (%.0f ₪) לא מכסה את העלות. התשלום של הלקוח עוד לא הגיע לבנק" % self.c.cash())
-            inputs = [{"key": "supplier_ref", "label": "מספר ההזמנה אצל הספק", "required": True}, {"key": "cost_usd", "label": "כמה שילמת, בדולרים", "type": "number", "value": q["usd"], "required": True}] if sup.manual else []
+            inputs = [{"key": "supplier_ref", "label": "מספר משלוח או סימון שלך" if own else "מספר ההזמנה אצל הספק", "required": True}, {"key": "cost_usd", "label": "עלות המוצר והמשלוח, בדולרים" if own else "כמה שילמת, בדולרים", "type": "number", "value": q["usd"], "required": True}] if sup.manual else []
             why = "עלות %.2f$ כולל משלוח. רווח צפוי מההזמנה לפני פרסום: %.0f ₪." % (q["usd"], profit)
             if sup.manual:
-                why += " להזמין %d יח' בכתובת %s אל: %s, %s, %s, מיקוד %s, טל' %s." % (o["units"], s["url"], o["name"], o["address"], o["city"], o["zip"], o["phone"])
-            self.c.propose("supplier_order", "הזמנה מהספק עבור %s: %d יח', %.0f ₪" % (o["id"], o["units"], cost), " ".join(warn + [why]),
+                why += " %s אל: %s, %s, %s, מיקוד %s, טל' %s." % ("לארוז ולשלוח %d יח'" % o["units"] if own else "להזמין %d יח' בכתובת %s" % (o["units"], s["url"]), o["name"], o["address"], o["city"], o["zip"], o["phone"])
+            self.c.propose("supplier_order", ("משלוח מהמלאי שלך עבור %s: %d יח', %.0f ₪" if own else "הזמנה מהספק עבור %s: %d יח', %.0f ₪") % (o["id"], o["units"], cost), " ".join(warn + [why]),
                            {"order": o["id"], "usd": q["usd"]}, cost, "supply:" + o["id"], "fulfil", inputs, days=10, force_ask=bool(warn))
 
     def tracking(self):
-        sup, ship = connect.get(self.c, "supplier"), self.c.config()["ship"]
+        ship = self.c.config()["ship"]
         for o in self.c.q("select * from orders where status in('ordered','shipped')"):
+            sup = connect.supplier_for(self.c, self.product_of(o["product"])["supplier"])
             t = sup.track(o)
             if o["status"] == "ordered" and t["tracking"]:
                 self.shipped(o, t["tracking"], t["carrier"])
@@ -522,15 +550,21 @@ class Engine:
         if not cold:
             return
         self.c.log("market", "warn", "המוצר מתקרר, יום %d ברצף: %s. %s" % (cold[p["id"]], ", ".join(facts["cold"]), why))
-        if cold[p["id"]] < 5 or self.c.one("select 1 from actions where kind='product_switch' and status in('pending','approved','running')") or not self.c.once("switch", 10):
+        if cold[p["id"]] < 5 or self.busy or self.c.one("select 1 from actions where kind='product_switch' and status in('pending','approved','running')") or not self.c.once("switch", 10):
             return
         cand = self.candidates(sup)
-        new = self.package(sup, cand)
-        if new:
-            self.offer(new, why)
+
+        def go():
+            new = self.package(sup, cand)
+            if new:
+                self.offer(new, why)
+            else:
+                top = "; ".join("%s (%s, %.2f$)" % (x["name"], x["why"], x["usd"]) for x in cand[:3]) or "אין עדיין נתונים. צריך לחבר ספק עם API"
+                self.c.log("market", "critical", "כדאי להחליף מוצר. המועמדים שעולים הכי מהר: " + top)
+        if self.c.demo or self.c.get("connectors")["brain"] in ("none", "off"):
+            go()
         else:
-            top = "; ".join("%s (%s, %.2f$)" % (x["name"], x["why"], x["usd"]) for x in cand[:3]) or "אין עדיין נתונים. צריך לחבר ספק עם API"
-            self.c.log("market", "critical", "כדאי להחליף מוצר. המועמדים שעולים הכי מהר: " + top)
+            self.aside("בניית מוצר מחליף", go)
 
     def candidates(self, sup):
         """Products that more and more shops are adding. With a week of snapshots it is measured growth, before that it is shops per day since the item appeared."""
@@ -574,15 +608,93 @@ class Engine:
                     return new
         return None
 
-    def write_up(self, pid, name, variant, s, imgs, why=""):
-        """The model writes the page; prices come from the cost formula, and every text passes the claims filter."""
+    def own_product(self, b, photos):
+        """A product the owner brought: read its page, look at the pictures, understand it, and only then write and build. Ends in a request."""
+        c, page, url, name = self.c, {}, str(b.get("url") or "").strip(), str(b.get("name") or "").strip()[:120]
+        own, facts = bool(b.get("own")), str(b.get("details") or "").strip()[:800]
+        s = {"id": "", "url": url, "cj_vid": str(b.get("cj_vid") or "").strip()[:60], "cj_logistic": "", "unit_usd": float(b.get("usd") or 0), "ship_usd_est": float(b.get("ship") or 0), "free_ship_over_usd": 1e9}
+        pid = "m" + hashlib.sha1((url or name + str(c.now())).encode()).hexdigest()[:10]
+        fx = c.config()["fx"]["usd_ils"]
+        if own:
+            s.update(own=True, days=[1, 5])
+        if b.get("money") == "ILS":
+            s["unit_usd"], s["ship_usd_est"] = round(s["unit_usd"] / fx, 2), round(s["ship_usd_est"] / fx, 2)
+        cj = re.search(r"cjdropshipping\.com/.*?-p-([\w-]+)\.html", url)
+        links, public = [], bool(b.get("rights"))
+        if cj and c.get("connectors")["supplier"] == "cj" and not own:  # the supplier's own data: exact variant, price and shipping
+            d = connect.get(c, "supplier").detail(cj[1])
+            v = next((x for x in d["variants"] if x["vid"] == s["cj_vid"]), None) or min(d["variants"], key=lambda z: z["usd"])
+            s["cj_vid"] = v["vid"]
+            q = connect.get(c, "supplier").quote(s, 1)
+            s.update(cj_logistic=q["ship"], unit_usd=v["usd"], ship_usd_est=round(q["usd"] - v["usd"], 2))
+            page, links, public = {"name": d["name"], "text": v["name"]}, d["images"][:4], True
+        elif url:
+            try:
+                page = product_page.read(url)
+                links = page["images"][:4]
+                if not s["unit_usd"] and page["price"] and page["currency"] in ("USD", "ILS"):
+                    s["unit_usd"] = round(page["price"] / (fx if page["currency"] == "ILS" else 1), 2)
+            except product_page.Unreadable as e:
+                if not photos:
+                    raise Refused("%s. בינתיים אפשר לשמור תמונות מהעמוד ולצרף אותן לטופס" % e)
+                c.log("founder", "info", "עמוד הספק לא נקרא (%s). ממשיך לפי התמונות והפרטים שלך" % e)
+        refs = self.save_refs(pid, photos, links if not photos else [])
+        name = name or page.get("name", "")
+        if not name:
+            raise Refused("צריך לכתוב מה המוצר")
+        if not 0 < s["unit_usd"] < 200:
+            raise Refused("צריך את העלות של יחידה: היא לא הופיעה בעמוד")
+        if not refs:
+            raise Refused("צריך לפחות תמונה אחת של המוצר, JPG או PNG")
+        imgs = []
+        if public:  # pictures the owner may publish; anything else is only looked at
+            os.makedirs(os.path.join(c.dir, "creatives"), exist_ok=True)
+            for p in refs:
+                imgs.append(os.path.basename(p))
+                with open(p, "rb") as f, open(os.path.join(c.dir, "creatives", imgs[-1]), "wb") as g:
+                    g.write(f.read())
+        new = self.write_up(pid, name, page.get("name") if page.get("name") != name else "", s, imgs, "המוצר נבחר על ידך", refs, " ".join(x for x in (facts, page.get("text", "")) if x))
+        if not new:
+            raise Refused("המודל לא הפיק דף תקין. לנסות שוב, או להוסיף פרטים על המוצר")
+        if not new.get("model") and not imgs:
+            raise Refused("לא הצלחתי לבנות מודל תלת־ממד שדומה למוצר, ואין תמונות שמותר לפרסם. צריך להעלות תמונות משלך ולסמן שמותר להשתמש בהן")
+        self.offer(new)
+
+    def save_refs(self, pid, photos, links):
+        """Pictures to study, kept outside the public folder."""
+        d, out = os.path.join(self.c.dir, "refs"), []
+        os.makedirs(d, exist_ok=True)
+        for u in links:
+            try:
+                photos = photos + [product_page.picture(u)[0]]
+            except product_page.Unreadable:
+                pass
+        for raw in photos[:4]:
+            ext = next((e for sig, e in product_page.KINDS if raw.startswith(sig)), None)
+            if ext and len(raw) <= 8_000_000:
+                out.append(os.path.join(d, "%s-%s%s" % (pid, hashlib.sha1(raw).hexdigest()[:8], ext)))
+                with open(out[-1], "wb") as f:
+                    f.write(raw)
+        return out
+
+    def study(self, name, facts, refs):
+        """What the pictures really show. The page may only claim what is written here or in the supplier's facts."""
+        return refs and brain.ask(self.c, "אלה תמונות של מוצר אחד. נתח אותו כמו מעצב מוצר. רק מה שרואים או מה שכתוב בעובדות; מה שלא בטוח כתוב תחת doubts.", {"name": name, "facts": facts}, {
+            "what": "מה המוצר ולמה הוא משמש, משפט אחד", "parts": "כל החלקים הנראים, מלמעלה למטה: צורה, מיקום וגודל יחסי", "size": "יחסי מידות: רוחב, גובה, עומק. מידות אמיתיות רק אם הן כתובות",
+            "materials": "החומר והגימור של כל חלק", "colors": "צבע hex מדויק של כל חלק כפי שהוא נראה באור לבן", "marks": "שם מותג או דגם של יצרן, לוגו או דמות מוכרת, בתמונות, בשם או בעובדות. רק השמות, או none", "doubts": "מה לא ברור מהתמונות"}, brain.pictures(refs)) or None
+
+    def write_up(self, pid, name, variant, s, imgs, why="", refs=(), facts=""):
+        """The model looks at the product, writes the page and builds it in 3D; prices come from the cost formula, and every text passes the claims filter."""
+        refs = list(refs) or [self.c.image(x) for x in imgs]
+        seen = self.study(name, facts, refs)
         cfg = self.c.config()
         F = {"brand": "שם קצר ומקורי לחנות בעברית, לא שם של מותג קיים", "theme": "העיצוב שמתאים למוצר. להחזיר רק את השם באנגלית: " + "; ".join("%s (%s)" % x for x in THEMES.items()), "months": "מספרי החודשים שבהם המוצר רלוונטי, בפסיקים, או all",
              "name": "שם המוצר בעברית", "headline": "כותרת ענקית למסך הפתיחה: 2 עד 4 מילים, עד 24 תווים", "subhead": "משפט אחד, עד 110 תווים", "how_title": "כותרת איך זה עובד", "how_note": "הסתייגות כנה אחת", "use_title": "כותרת שימושים, עד 24 תווים"}
         for k, n, txt in (("how", 3, "איך זה עובד"), ("use", 4, "שימוש"), ("ad", 3, "מודעה"), ("faq", 3, "שאלה נפוצה")):
             for i in range(1, n + 1):
                 F["%s%d_t" % (k, i)], F["%s%d_b" % (k, i)] = txt + (": כותרת, עד 20 תווים" if k in ("how", "use") else ": כותרת"), txt + ": טקסט, עד 180 תווים"
-        t = brain.ask(self.c, "כתוב דף מוצר מלא בעברית. רק עובדות שמופיעות בנתונים. אל תמציא מידות, חומרים או תוצאות.", {"name": name, "variant": variant}, F)
+        t = brain.ask(self.c, "כתוב דף מוצר מלא בעברית. רק עובדות שמופיעות בנתונים. אל תמציא מידות, חומרים או תוצאות, ואל תעתיק משפטים מהספק. seen הוא מה שנראה בתמונות: להשתמש בו כדי לתאר את המוצר הזה דווקא, לא כדי לטעון על חומר שלא כתוב ב־facts. בלי שמות מותגים."
+                      + (" המוצר נשלח מישראל." if s.get("own") else ""), {"name": name, "variant": variant, "facts": facts[:2500], "seen": seen and {k: v for k, v in seen.items() if k != "colors"}}, F)
         t = t and {k: brain.clean(z, 220) for k, z in t.items()}
         if not t or not all(t.values()):
             self.c.log("market", "warn", "הטקסט למוצר \"%s\" לא עבר את הבדיקות. מנסה מוצר אחר" % name[:60])
@@ -593,32 +705,113 @@ class Engine:
             need = ((s["unit_usd"] * i + s["ship_usd_est"]) * cfg["fx"]["usd_ils"] + pr["payment_fee_fixed"]) / (1 - pr["target_margin_pct"] / 100 - pr["payment_fee_pct"] / 100)
             opts.append({"id": oid, "units": i, "price": max(49 + 30 * (i - 1), int(need // 10 * 10 + 9)), "label": label, "payment_link": ""})
         pair = lambda k, n: [[t["%s%d_t" % (k, i)], t["%s%d_b" % (k, i)]] for i in range(1, n + 1)]
-        model = self.sculpt(name, variant, t["name"])
+        s["id"] = pid
+        model, note = self.sculpt(name, variant, t["name"], refs, seen, t["theme"])
+        if seen and seen["marks"].strip().lower() not in ("none", "אין", "") and brain.clean(seen["marks"], 160):
+            note += " שים לב, זה כנראה שייך למותג או לדמות של מישהו אחר: %s. למכור רק עם אישור או כמשווק מורשה." % seen["marks"].strip()
         return {"id": pid, "name": t["name"], "brand": t["brand"], "theme": t["theme"], **({"model": model} if model else {}), "season": months, "price": opts[0]["price"], "cost": round((s["unit_usd"] + s["ship_usd_est"]) * cfg["fx"]["usd_ils"], 2), "ship_per_unit": 0,
                 "supplier": s, "facts_verified": False, "sample_received": False, "options": opts, "default_option": "two", "creatives": imgs,
                 "images": {k: "/creative/" + imgs[i % len(imgs)] for i, k in enumerate(("hero", "layers", "cat"))} if imgs else {},
-                "why": why + "." if why else "", "bank": {"ads": pair("ad", 3), "headlines": [], "posts": []},
+                "why": " ".join(x for x in (why + "." if why else "", note.strip()) if x), "bank": {"ads": pair("ad", 3), "headlines": [], "posts": []},
                 "copy": {**{k: t[k] for k in ("headline", "subhead", "how_title", "how_note", "use_title")}, "how": pair("how", 3), "uses": pair("use", 4),
-                         "specs": [["דגם", brain.clean(variant, 80) or "לפי עמוד הספק"]], "faq": [{"q": a, "a": b} for a, b in pair("faq", 3)]}}
+                         "specs": [["דגם", brain.clean(variant, 80) or ("כפי שמופיע בתמונות" if imgs else "לפי עמוד הספק")]], "faq": [{"q": a, "a": b} for a, b in pair("faq", 3)]}}
 
-    def sculpt(self, name, variant, hebrew):
-        """The 3D product for the page. One chance to fix a mistake; without a model the page puts the photos on the stage."""
+    def sculpt(self, name, variant, hebrew, refs=(), seen=None, theme="emerald"):
+        """The 3D product, built from its photos. With Blender here it is also rendered and compared to them, and corrected once.
+        Returns (model or None, a note for the owner). Without a model the page puts the photos on the stage."""
         with open(os.path.join(launch.HERE, "model-guide.md"), encoding="utf-8") as f:
-            task = "בנה מודל תלת־ממד של המוצר לפי המדריך. רק חלקים שסביר שיש במוצר הזה.\n\n" + f.read()
-        wrong = ""
-        for _ in range(2):
-            t = brain.ask(self.c, task + wrong, {"name": name, "variant": variant, "hebrew": hebrew}, {"model": "אובייקט ה-JSON של המודל, כטקסט, בלי הסברים"})
-            if not t:
-                return None
+            guide = f.read()
+        pics, field = brain.pictures(refs), {"model": "אובייקט ה-JSON של המודל, כטקסט, בלי הסברים"}
+        data = {"name": name, "variant": variant, "hebrew": hebrew, "seen": seen}
+        task = ("בנה מודל תלת־ממד של המוצר לפי המדריך. " + ("התמונות הן המקור: אותה צורה, אותם יחסים, אותם צבעים ואותם חלקים, כך שלקוח יזהה את המוצר. בתוך המוצר, שלא נראה בתמונות, רק מה שסביר מאוד. "
+                if pics else "רק חלקים שסביר שיש במוצר הזה. ") + "\n\n" + guide)
+
+        def build(task, data, images):
+            wrong = ""
+            for _ in range(2):  # one chance to fix a mistake
+                t = brain.ask(self.c, task + wrong, data, field, images)
+                if not t:
+                    return None
+                try:
+                    m = LOOK.clean_model(t["model"])
+                    for l in m["layers"]:
+                        l["label"] = brain.clean(l["label"], 28) or ""
+                    return m
+                except LOOK.Bad as e:
+                    wrong = "\n\nהניסיון הקודם נפסל: %s. תקן והחזר את המודל המלא." % str(e)[:200]
+        m = build(task, data, pics)
+        if not m:
+            self.c.log("market", "info", "לא נבנה מודל תלת־ממד למוצר. הבמה באתר תציג את התמונות")
+            return None, ""
+        if not pics:
+            return m, "המודל התלת־ממדי נבנה בלי תמונות, לפי השם בלבד."
+        if not studio.command():
+            return m, "המודל התלת־ממדי נבנה מהתמונות. לבדוק באתר שהוא דומה למוצר."
+        best = None  # (score, model)
+        for turn in range(2):
+            shots = self.stills(m, theme)
+            v = shots and brain.ask(self.c, "%d התמונות הראשונות הן המוצר האמיתי, והבאות הן המודל שבנינו, אחרונה בפירוק. השווה בקפדנות צורה, יחסים, צבעים וחלקים. זווית, רקע ותאורה לא חשובים." % min(2, len(pics)), {"name": name},
+                                    {"score": "מספר שלם 1 עד 10: כמה לקוח יזהה שזה אותו מוצר", "fixes": "מה לתקן, לפי חשיבות, עם מספרים וצבעי hex. none אם אין"}, pics[:2] + shots)
+            if not v:
+                break
+            score = int((re.findall(r"\d+", v["score"]) or ["0"])[0])
+            best = max(best or (0, m), (score, m), key=lambda x: x[0])
+            if turn or score >= 9:
+                break
+            m = build(task + "\n\nזה המודל הקודם, והתמונות האחרונות הן הרינדור שלו. תקן את מה שכתוב ב־fixes והחזר את המודל המלא.", {**data, "previous": m, "fixes": v["fixes"][:3000]}, pics[:2] + shots)
+            if not m:
+                break
+        if not best:
+            return m, "המודל התלת־ממדי נבנה מהתמונות. לבדוק באתר שהוא דומה למוצר."
+        score, m = best
+        self.c.log("market", "info", "המודל התלת־ממדי הושווה לתמונות המוצר: ציון דמיון %d מתוך 10" % score)
+        if score < 5:
+            return None, "המודל התלת־ממדי לא יצא דומה מספיק, ולכן האתר יציג תמונות."
+        return m, "דמיון המודל התלת־ממדי לתמונות, לפי המודל: %d מתוך 10." % score
+
+    def stills(self, model, theme):
+        """Three quick renders, as pictures for the model to look at."""
+        with tempfile.TemporaryDirectory() as d:
             try:
-                m = LOOK.clean_model(t["model"])
-                for l in m["layers"]:
-                    l["label"] = brain.clean(l["label"], 28) or ""
-                return m
-            except LOOK.Bad as e:
-                wrong = "\n\nהניסיון הקודם נפסל: %s. תקן והחזר את המודל המלא." % str(e)[:200]
-        self.c.log("market", "info", "לא נבנה מודל תלת־ממד למוצר. הבמה באתר תציג את התמונות")
-        return None
+                studio.run({"what": "stills", "model": model, "look": LOOK.palette(theme, "x"), "font": self.font(theme), "headline": "", "out": d}, 900)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                self.c.log("market", "warn", "הרינדור לא הצליח: %s" % str(e)[-200:])
+                return None
+            return brain.pictures([os.path.join(d, "still-%s.jpg" % x) for x in "abc"])
+
+    def font(self, theme):
+        return os.path.join(LOOK.ASSETS, "fonts", LOOK.FONTS[LOOK.palette(theme, "x")["font"]][1] + "-hebrew.woff2")
+
+    def film(self):
+        """Once per model, where Blender is installed: ad pictures, then the frames the site plays. The store sells as usual meanwhile."""
+        p = self.c.product()
+        if self.c.demo or self.busy or not p.get("model") or p.get("model_file") or p.get("stage", "model") != "model" or not studio.command():
+            return
+        m = LOOK.model_for(self.c.store, p)
+        if not m or "layers" not in m or "film" in m or not self.c.once("film:" + LOOK.fingerprint(m), 30):
+            return
+
+        def go():
+            same = lambda: self.c.product()["id"] == p["id"] and self.c.product().get("model") == p["model"]
+            d = studio.make(self.c.store, "ads")
+            os.makedirs(os.path.join(self.c.dir, "creatives"), exist_ok=True)
+            made = []
+            for i in "123":
+                made.append("%s-render%s-%s.jpg" % (re.sub(r"[^\w-]", "", p["id"]), i, LOOK.fingerprint(m)[:6]))
+                with open(os.path.join(d, "ad-%s.jpg" % i), "rb") as f, open(os.path.join(self.c.dir, "creatives", made[-1]), "wb") as g:
+                    g.write(f.read())
+            with self.c.lock:
+                if same():
+                    now = self.c.product()
+                    now["creatives"] = [x for x in now.get("creatives") or [] if x not in made] + made
+                    self.c.save_store("product.json", now)
+            studio.make(self.c.store, "film")
+            with self.c.lock:
+                if same():
+                    self.rebuild()
+                    self.c.log("founder", "info", "הרינדור ב־Blender הסתיים, והאתר מציג אותו")
+        self.c.log("founder", "info", "התחיל רינדור של המוצר ב־Blender. זה לוקח זמן, והחנות ממשיכה לעבוד")
+        self.aside("רינדור המוצר", go)
 
     def fetch_images(self, pid, urls):
         out, d = [], os.path.join(self.c.dir, "creatives")
@@ -656,7 +849,7 @@ class Engine:
                 c.log("finance", "warn", "שער הדולר לא התעדכן: %s" % str(e)[:80])
         opt = next(o for o in p["options"] if o["id"] == p["default_option"])
         try:
-            q = connect.get(c, "supplier").quote(p["supplier"], opt["units"])["usd"]
+            q = connect.supplier_for(c, p["supplier"]).quote(p["supplier"], opt["units"])["usd"]
         except Refused:
             return
         row = next(x for x in launch.numbers(cfg, p) if x["id"] == opt["id"])
@@ -728,7 +921,8 @@ class Engine:
         o = self.order(p["order"])
         if o["status"] != "paid" or self.refund_open(o["id"]):
             raise Refused("ההזמנה בוטלה או כבר טופלה")
-        s, sup = self.product_of(o["product"])["supplier"], self.need("supplier")
+        s = self.product_of(o["product"])["supplier"]
+        sup = connect.supplier_for(self.c, s) or self.need("supplier")
         if sup.manual:
             return sup.order(o, s, None, p)
         q = sup.quote(s, o["units"])

@@ -1,7 +1,7 @@
 ---
 name: ecom-auto
-description: Runs the whole ecom pipeline end to end for an Israeli, Hebrew store without stopping for questions - scout, spy, source, price, brand, illustrated RTL store, legal pages, ads - leaving only what the owner must do. Use when the user says "תבנה לי חנות", "חנות חדשה בתחום X", "תעשה הכול אוטומטית", "build me a store automatically", or pastes payment links to connect.
-argument-hint: "[niche, or payment links]"
+description: Runs the whole ecom pipeline end to end for an Israeli, Hebrew store without stopping for questions - scout, spy, source, price, brand, illustrated RTL store, legal pages, ads - leaving only what the owner must do. Use when the user says "תבנה לי חנות", "חנות חדשה בתחום X", "תעשה הכול אוטומטית", "build me a store automatically", sends a product link or product photos to build a store around ("תבנה לי חנות למוצר הזה"), or pastes payment links to connect.
+argument-hint: "[niche, product link or photos, or payment links]"
 ---
 
 # ecom-auto
@@ -13,16 +13,27 @@ If the user pasted payment links or business details, just run `connect` or `bus
 
 For a new store, move an existing `store/` to `stores/<name>/` first. Never overwrite it.
 
+**Did the user bring a product?** A link (AliExpress, CJ, any supplier or shop), photos, or stock at home: skip steps 1 and 3, and start here.
+
+- Read the link: `python3 ${CLAUDE_SKILL_DIR}/product_page.py URL --out store/refs`. It prints name, text and price and saves the photos. Look at every photo.
+- `blocked` (AliExpress almost always): do not try to get around the check. If the user's own browser is connected to this session, open the page there and read it with them; otherwise ask for 3 or 4 screenshots or photos and the price, in one message.
+- Write down what the product really is: parts from top to bottom, proportions, material and exact colour of each, what is unclear. The copy and the model come from this, not from the name.
+- Photos from a supplier or another shop are for study. They go on the site only if the user says they may use them.
+- Stock at home: `"supplier": {"own": true, "days": [1, 5], ...}`. The site then says it ships from Israel. Step 2's import limits do not apply.
+- A brand, a character or a logo on it, or a product that needs approval: say so before building.
+
 1. **Scout.** Find 5 growing stores with web search, then `ecom-scout inspect` each. Record ads and traffic with their source in `store/viral.json`. Unknown views stay null.
 2. **Filter for Israel.** Prefer light, non-electric, no medical claims, no brands, customer price under $75 (VAT-free personal import; check the current threshold), landed cost under 40% of price. Check Israeli sellers' prices.
 3. **Spy.** `ecom-spy fetch` the winner, so the sweep can compare.
 4. **Source.** `ecom-source add-quote`, `compare`, `check`. Read list prices with the region set to Israel. Stop at a CAPTCHA. Anything not read is an estimate: label it.
 5. **Brand.** A short Hebrew name; check that the domain is free (RDAP).
 6. **Write** `store/config.json` (exchange rate from the Bank of Israel) and `store/product.json`, in the shape of `engine/config.json` and `engine/demo/mat.json`: three `options`, `facts_verified: false`, Hebrew `copy`. State only what a supplier listing supports.
-7. **Design.** Pick `theme` in `store/config.json`: `{"look": "emerald|midnight|ember|plum|graphite|olive|ocean|rose"}`, or your own `{"deep","paper","accent","font"}` (fonts: serif, thin, round, poster). Read `${CLAUDE_SKILL_DIR}/model-guide.md` and write the product as `model` in `store/product.json`. This is what makes the store: study the supplier's photos and build the real parts, 12 to 40 of them, in 3 to 6 named layers. A real 3D file goes in `store/art/model.glb` instead. Headline: 2 to 4 words. No AI "photos" of a product nobody has held.
-8. **Launch.** `python3 ${CLAUDE_SKILL_DIR}/launch.py all`, then `ecom-build/build.py sweep`. Then look at it: see "The bar" below.
+7. **Design.** Pick `theme` in `store/config.json`: `{"look": "emerald|midnight|ember|plum|graphite|olive|ocean|rose"}`, or your own `{"deep","paper","accent","font"}` (fonts: serif, thin, round, poster). Read `${CLAUDE_SKILL_DIR}/model-guide.md` and write the product as `model` in `store/product.json`. This is what makes the store: study the supplier's photos and build the real parts, 12 to 40 of them, in 3 to 6 named layers. Then prove it looks like the product: `python3 ${CLAUDE_SKILL_DIR}/studio.py stills` renders three pictures into `store/studio/`. Put them next to the real photos, fix shape, proportions and colours, and repeat until a customer would say it is the same item. A real 3D file goes in `store/art/model.glb` instead. Headline: 2 to 4 words. No AI "photos" of a product nobody has held.
+8. **Render and launch.** `python3 ${CLAUDE_SKILL_DIR}/studio.py film` renders the frames the site plays while scrolling, and `studio.py ads` three square ad pictures. Run the film in the background: minutes with a graphics card, about half an hour without. Then `python3 ${CLAUDE_SKILL_DIR}/launch.py all`, then `ecom-build/build.py sweep`. Then look at it: see "The bar" below.
 9. **Ads.** Three 9:16 scripts in `store/ads/scripts.md`.
 10. **Report** the profit per option, what is estimated, and the blockers `launch.py check` lists.
+
+**Blender.** `studio.py check` says if it is here. If not, `studio.py setup` installs it (free, about 1 GB): tell the user, and do it. If it cannot run here, the site draws the same model live in the browser, so nothing else changes. After any change to `model`, render again: old frames are ignored.
 
 ## The bar
 

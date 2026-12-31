@@ -1,5 +1,6 @@
 /* The stage: one 3D product that travels with the visitor from the first screen to the buy button.
    Reads <script id="model"> (format: model-guide.md), builds the product from code, lights it like a studio, and moves it by scroll.
+   When studio.py has rendered the product in Blender, the same scroll plays those frames instead; if they fail to load, the live 3D takes over.
    Plain script, no modules, so the page also works when opened from a folder. Any failure leaves the flat page as it was. */
 (() => {
 const T = window.THREE, root = document.documentElement, $ = (s, e = document) => e.querySelector(s), $$ = (s, e = document) => [...e.querySelectorAll(s)];
@@ -259,8 +260,19 @@ function studio(renderer, tint) {                                    // softboxe
   const p = new T.PMREMGenerator(renderer), t = p.fromScene(s, .025).texture; p.dispose(); return t;
 }
 
-async function start() {
-  const spec = JSON.parse($('#model').textContent), story = $('.story'), canvas = $('#stage'), small = Math.min(innerWidth, innerHeight) < 700;
+/* ---------- film: frames rendered in Blender. film.json says where the product is in each one ---------- */
+async function reel(film, small) {
+  const n = film.frames.length, img = [], lite = small || navigator.connection?.saveData, order = [];
+  const get = (i, again = 1) => new Promise((ok, no) => { const m = new Image(); m.onload = () => { img[i] = m; ok(); }; m.onerror = () => again ? get(i, 0).then(ok, no) : no(Error('film ' + i)); m.src = `film/${lite ? 's/' : ''}${String(i).padStart(3, '0')}.webp?v=${film.v}`; });
+  await get(0);
+  for (const gap of [8, 4, 2, 1]) for (let i = gap; i < n; i += gap) if (!order.includes(i)) order.push(i);   // the whole story first, then the frames in between
+  const out = {near: null, frame(f) { const k = Math.round(f); for (let d = 0; d < n; d++) for (const i of [k - d, k + d]) if (img[i]) return [img[i], film.frames[i]]; }};
+  const next = async () => { while (order.length) { const i = order.shift(); await get(i).then(() => out.near?.(i), () => 0); } };
+  out.load = () => { for (let i = 0; i < 5; i++) next(); };
+  return out;
+}
+
+function lights(canvas, small) {
   const renderer = new T.WebGLRenderer({canvas, alpha: true, antialias: true, powerPreference: 'high-performance'});
   renderer.toneMapping = T.ACESFilmicToneMapping; renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFShadowMap;
   const scene = new T.Scene(), cam = new T.PerspectiveCamera(24, 1, .1, 60), css = getComputedStyle(root); cam.position.z = 9;
@@ -268,20 +280,27 @@ async function start() {
   const key = new T.DirectionalLight('#fff4e4', 1.9); key.position.set(-3.2, 5.2, 5.5); key.castShadow = true; key.shadow.mapSize.setScalar(small ? 1024 : 2048); key.shadow.radius = small ? 6 : 9; key.shadow.bias = -.0004; key.shadow.normalBias = .035;
   Object.assign(key.shadow.camera, {left: -3.4, right: 3.4, top: 3.4, bottom: -3.4, near: .5, far: 18});
   const rim = new T.DirectionalLight(new T.Color(css.getPropertyValue('--accent').trim() || '#fff').lerp(new T.Color('#fff'), .6), 1); rim.position.set(5, 2.5, -4); scene.add(key, key.target, rim);
-  if (document.fonts) await Promise.race([document.fonts.load(`500 40px ${getComputedStyle($('h1')).fontFamily}`, 'א'), new Promise(r => setTimeout(r, 1500))]);
+  return {renderer, scene, cam, key};
+}
 
-  const made = spec.file ? await fromFile(spec.file) : spec.photos ? await fromPhotos(spec.photos) : build(spec, small), {group, layers, spins} = made;
-  const holder = new T.Group(); scene.add(holder);
+async function start(live) {
+  const spec = JSON.parse($('#model').textContent), story = $('.story'), canvas = $('#stage'), small = Math.min(innerWidth, innerHeight) < 700;
+  const film = live ? null : spec.film, tape = film && await reel(film, small);
+  const {renderer, scene, cam, key} = film ? {cam: {aspect: 1, position: {z: 9}}} : lights(canvas, small);
+  if (document.fonts && !film) await Promise.race([document.fonts.load(`500 40px ${getComputedStyle($('h1')).fontFamily}`, 'א'), new Promise(r => setTimeout(r, 1500))]);
+
+  const made = film ? {layers: film.boxes, spins: []} : spec.file ? await fromFile(spec.file) : spec.photos ? await fromPhotos(spec.photos) : build(spec, small), {group, layers, spins} = made;
+  const holder = new T.Group(); scene?.add(holder);
 
   /* explode: layers spread along the product's own axis, top one first */
-  const N = layers.length, B = layers.map(l => new T.Box3().setFromObject(l.g)), all = B.reduce((a, b) => a.clone().union(b)), H = B.map(b => b.max.y - b.min.y);
+  const N = layers.length, B = layers.map(l => film ? new T.Box3(new T.Vector3(...l[0]), new T.Vector3(...l[1])) : new T.Box3().setFromObject(l.g)), all = B.reduce((a, b) => a.clone().union(b)), H = B.map(b => b.max.y - b.min.y);
   const gap = clamp((2 - H.reduce((a, b) => a + b, 0)) / Math.max(1, N - 1), .17, .6), off = []; let y = 0;
   for (let i = 0; i < N; i++) { y -= H[i] / 2; off.push(y - (B[i].max.y + B[i].min.y) / 2); y -= H[i] / 2 + gap; }
   const mean = -(y + gap) / 2; for (let i = 0; i < N; i++) off[i] += mean;
   const floor = new T.Mesh(new T.PlaneGeometry(9, 9).rotateX(-Math.PI / 2), new T.ShadowMaterial({opacity: .3, color: '#000', depthWrite: false})); floor.position.y = all.min.y - .012; floor.receiveShadow = true;
-  const units = [new T.Group()]; units[0].add(group, floor); holder.add(units[0]);
+  const units = [new T.Group()]; if (!film) units[0].add(group, floor); holder.add(units[0]);
   const most = Math.max(1, ...$$('#order [name=opt]').map(o => +o.dataset.units || 1));
-  for (let i = 1; i < Math.min(most, 4); i++) { const u = new T.Group(); u.add(group.clone(true)); u.visible = false; units.push(u); holder.add(u); }
+  for (let i = 1; i < Math.min(most, 4); i++) { const u = new T.Group(); if (!film) u.add(group.clone(true)); u.visible = false; units.push(u); holder.add(u); }
 
   /* poses. rot: degrees [x, y, z]. box: centre x, centre y, width, height as part of the screen (x from the left) */
   const pose = spec.pose || (spec.photos ? 'face' : all.max.y > .75 ? 'stand' : 'lie');
@@ -290,6 +309,7 @@ async function start() {
     face: {hero: [76, -4, 24], steps: [[84, 0, 4], [80, 0, -12], [86, 0, 14]], open: [24, -30, 8], dive: [40, -40, 22], buy: [86, 0, 0]}}[pose];
   if (spec.photos) Object.assign(R, {hero: [82, -4, 7], steps: [[86, 0, -3], [80, 0, 4], [88, 0, -2]], open: [80, -6, 0], dive: [70, -8, 8]});
   Object.assign(R, spec.views || {});
+  const cut = [0]; if (film) for (const c of film.counts) cut.push(cut.at(-1) + c);   // which frame each scroll stop shows
   let W = 1, Hh = 1, keys = [], vh = 1, last = -1, dirty = true, tall = false;
   const E = new T.Euler(), v3 = new T.Vector3(), Q = r => new T.Quaternion().setFromEuler(E.set(r[0] * RAD, r[1] * RAD, r[2] * RAD, 'ZXY'));
   const slide = i => spec.photos ? (i - (N - 1) / 2) * 1.75 : 0;        // photos spread sideways, parts along their axis
@@ -301,16 +321,17 @@ async function start() {
   const at = (y, name, rot, ex, box, o = {}) => keys.push({zoom: name === 'hero' || name === 'step' ? spec.zoom || 1 : name === 'buy' ? Math.sqrt(spec.zoom || 1) : 1, y, name, rot, ex, box, blur: 0, light: 1, turn: 0, cover: 0, ...o});
   function layout() {
     const w = canvas.clientWidth, h = canvas.clientHeight; if (!w || !h) return;
-    tall = w / h < .9; const deepIn = pose === 'face' ? [2.6, 3.4] : [1.35, 1.7]; vh = innerHeight; renderer.setPixelRatio(Math.min(devicePixelRatio, small ? 1.75 : 2)); renderer.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix();
+    tall = w / h < .9; const deepIn = pose === 'face' ? [2.6, 3.4] : [1.35, 1.7]; vh = innerHeight; cam.aspect = w / h;
+    if (film) { const d = Math.min(devicePixelRatio, 2); canvas.width = w * d; canvas.height = h * d; } else { renderer.setPixelRatio(Math.min(devicePixelRatio, small ? 1.75 : 2)); renderer.setSize(w, h, false); cam.updateProjectionMatrix(); }
     Hh = 2 * cam.position.z * Math.tan(12 * RAD); W = Hh * cam.aspect; keys = [];
     const box = s => { const e = $(s); if (!e) return null; const r = e.getBoundingClientRect(), t = r.top + scrollY; return {top: t, h: r.height}; };
     const how = box('.steps'), open = box('.open'), dive = box('.dive'), bento = box('.bento'), buy = box('.buy'), n = units.length;
-    at(0, 'hero', R.hero, 0, tall ? [.4, .66, 1.25, .66] : [.27, .6, .74, 1.12], {cover: .5});
-    if (how) { const s = R.steps, m = s.length, b = tall ? [.5, .33, .86, .46] : [.28, .53, .46, .74]; s.forEach((r, i) => at(how.top + i / m * (how.h - vh * .4), 'step', r, 0, b, {turn: .5 + i * .35})); at(how.top + how.h - vh * .8, 'step', s[m - 1], 0, b, {turn: 1.4}); }
-    if (open && N > 1) { const b = tall ? [.5, .5, .44, .6] : spec.photos ? [.5, .52, .8, .6] : [.5, .5, .42, .69]; at(open.top + vh * .05, 'open', R.open, .0, b, {turn: 1.6}); at(open.top + (open.h - vh) * .6, 'open', R.open, 1, b, {turn: 2.2}); at(open.top + (open.h - vh), 'open', R.open, 1, b, {turn: 2.4}); }
-    if (dive) { const ex = N > 1 && !spec.photos ? .62 : 0; at(dive.top + vh * .1, 'dive', R.dive, ex, [.42, .55, deepIn[0], deepIn[0]], {light: .6, turn: 3.2, cover: 1}); at(dive.top + Math.max(vh * .5, dive.h - vh), 'dive', [R.dive[0] + 8, R.dive[1] - 16, R.dive[2]], ex * 1.1, [.36, .46, deepIn[1], deepIn[1]], {light: .45, blur: 4, turn: 3.6, cover: 1}); }
-    if (bento) at(bento.top + bento.h - vh * .75, 'dive', [R.dive[0] + 14, R.dive[1] - 30, R.dive[2]], N > 1 && !spec.photos ? .75 : 0, [.6, .44, deepIn[1], deepIn[1]], {light: .42, blur: 9, turn: 4.2, cover: 1});
-    if (buy) { const b = tall ? [.5, .3, .84, .4] : [.27, .54, .44, .68]; at(buy.top - vh * .06, 'buy', R.buy, 0, b, {turn: 5, units: 1}); at(buy.top + buy.h, 'buy', R.buy, 0, b, {turn: 5.4, units: 1}); }
+    at(0, 'hero', R.hero, 0, tall ? [.4, .66, 1.25, .66] : [.27, .6, .74, 1.12], {cover: .5, f: 0});
+    if (how) { const s = R.steps, m = s.length, b = tall ? [.5, .33, .86, .46] : [.28, .53, .46, .74]; s.forEach((r, i) => at(how.top + i / m * (how.h - vh * .4), 'step', r, 0, b, {turn: .5 + i * .35, f: 1 + i})); at(how.top + how.h - vh * .8, 'step', s[m - 1], 0, b, {turn: 1.4, f: m}); }
+    if (open && N > 1) { const b = tall ? [.5, .5, .44, .6] : spec.photos ? [.5, .52, .8, .6] : [.5, .5, .42, .69]; at(open.top + vh * .05, 'open', R.open, .0, b, {turn: 1.6, f: 4}); at(open.top + (open.h - vh) * .6, 'open', R.open, 1, b, {turn: 2.2, f: 5}); at(open.top + (open.h - vh), 'open', R.open, 1, b, {turn: 2.4, f: 5}); }
+    if (dive) { const ex = N > 1 && !spec.photos ? .62 : 0; at(dive.top + vh * .1, 'dive', R.dive, ex, [.42, .55, deepIn[0], deepIn[0]], {light: .6, turn: 3.2, cover: 1, f: 6}); at(dive.top + Math.max(vh * .5, dive.h - vh), 'dive', [R.dive[0] + 8, R.dive[1] - 16, R.dive[2]], ex * 1.1, [.36, .46, deepIn[1], deepIn[1]], {light: .45, blur: 4, turn: 3.6, cover: 1, f: 7}); }
+    if (bento) at(bento.top + bento.h - vh * .75, 'dive', [R.dive[0] + 14, R.dive[1] - 30, R.dive[2]], N > 1 && !spec.photos ? .75 : 0, [.6, .44, deepIn[1], deepIn[1]], {light: .42, blur: 9, turn: 4.2, cover: 1, f: 8});
+    if (buy) { const b = tall ? [.5, .3, .84, .4] : [.27, .54, .44, .68]; at(buy.top - vh * .06, 'buy', R.buy, 0, b, {turn: 5, units: 1, f: 9}); at(buy.top + buy.h, 'buy', R.buy, 0, b, {turn: 5.4, units: 1, f: 9}); }
     keys.sort((a, b) => a.y - b.y); dirty = true;
   }
 
@@ -326,9 +347,10 @@ async function start() {
     const F = mix(a.units || 0, b.units || 0, t), ex = mix(a.ex, b.ex, t), cnt = 1 + (shown - 1) * F;
     const fa = fit(a.rot, a.ex, a.units ? shown : 1), fb = fit(b.rot, b.ex, b.units ? shown : 1), size = (k, f) => { const s = [k.box[2] * W / f.w, k.box[3] * Hh / f.h].sort((p, q) => p - q); return mix(s[0], s[1], k.cover * .5) * k.zoom; };
     const S = Math.exp(mix(Math.log(size(a, fa)), Math.log(size(b, fb)), t)), q = fa.q.clone().slerp(fb.q, t);
-    holder.quaternion.copy(q).premultiply(new T.Quaternion().setFromEuler(E.set(sy * .16, sx * .26, 0))); holder.scale.setScalar(S);
+    holder.quaternion.copy(q).premultiply(new T.Quaternion().setFromEuler(E.set(film ? 0 : sy * .16, film ? 0 : sx * .26, 0))); holder.scale.setScalar(S);
     const X = k => (k.box[0] - .5) * W, Y = k => (.5 - k.box[1]) * Hh;
     holder.position.set(mix(X(a) - fa.cx * S * (1 - a.cover), X(b) - fb.cx * S * (1 - b.cover), t), mix(Y(a) - fa.cy * S * (1 - a.cover), Y(b) - fb.cy * S * (1 - b.cover), t), 0);
+    if (film) { paint(mix(cut[a.f], cut[b.f], t), S, cnt, F * .42 * fb.w / (1 + .42 * (shown - 1)), mix(a.light, b.light, t), mix(a.blur, b.blur, t)); return label(ex, a.name === 'open' || b.name === 'open' ? 1 : 0); }
     layers.forEach((l, n) => { if (!spec.photos) l.g.position.y = off[n] * ex; else { l.g.position.x = slide(n) * ex; l.g.position.y = -.12 * n * (1 - ex); l.g.visible = !n || ex > .02; l.g.scale.setScalar(n ? Math.max(.01, Math.min(1, ex * 1.6)) : 1); } });
     units.forEach((u, n) => { const k = clamp(cnt - n); u.visible = n === 0 || k > .01; const c = n - (cnt - 1) / 2, s = n ? ease(k) : 1; u.scale.setScalar(Math.max(.001, s));
       v3.set(c * .42 * fb.w / (1 + .42 * (shown - 1)) * F, 0, 0).applyQuaternion(q.clone().invert()); u.position.copy(v3); if (n) { v3.set(0, -.1 * n, -.5 * n).applyQuaternion(q.clone().invert()); u.position.addScaledVector(v3, F); if (ex > .01) u.visible = false; } });
@@ -339,6 +361,15 @@ async function start() {
     canvas.style.filter = blur > .3 ? `blur(${blur.toFixed(1)}px)` : '';
     renderer.render(scene, cam); label(ex, a.name === 'open' || b.name === 'open' ? 1 : 0);
   }
+  const ink = film && canvas.getContext('2d'); let shot = null;
+  function paint(f, S, cnt, step, light, blur) {                       // the frame is drawn exactly where the 3D product would stand
+    shot = tape.frame(f); const [img, [cx, cy, , , side]] = shot, k = canvas.height / Hh, d = side * S * k, x = canvas.width / 2 + (holder.position.x + cx * S + sx * .16) * k, y = canvas.height / 2 - (holder.position.y + cy * S - sy * .1) * k;
+    ink.clearRect(0, 0, canvas.width, canvas.height); ink.imageSmoothingQuality = 'high';
+    for (let n = units.length - 1; n >= 0; n--) { const z = n ? clamp(cnt - n) : 1, w = d * ease(z) * (1 - .05 * n); if (z > .01) ink.drawImage(img, x + (n - (cnt - 1) / 2) * step * S * k - w / 2, y - .1 * n * S * k - w / 2, w, w); }
+    canvas.style.filter = (light < .99 ? `brightness(${light.toFixed(2)}) ` : '') + (blur > .3 ? `blur(${blur.toFixed(1)}px)` : '');
+  }
+  const project = v => { if (!film) return v.project(cam); v.applyQuaternion(holder.quaternion); const z = 8.2 / (8.2 - v.z), [cx, cy] = shot[1], S = holder.scale.x;   // the camera that took the frames
+    v.set(((cx + (v.x - cx) * z) * S + holder.position.x + sx * .16) / W * 2, ((cy + (v.y - cy) * z) * S + holder.position.y - sy * .1) / Hh * 2, 0); return v; };
   function label(ex, on) {                                           // names of the layers, tied to the real parts
     if (!lines || !labels.length) return;
     const cw = canvas.clientWidth, ch = canvas.clientHeight, vis = $('.open').getBoundingClientRect(), show = on && vis.top < ch * .3 && vis.bottom > ch * .8; let d = '';
@@ -346,7 +377,7 @@ async function start() {
     labels.forEach((li, n) => {
       const L = layers[+li.dataset.layer], k = show ? clamp((ex - .35 - n * .06) * 3.2) : 0; li.style.opacity = k; if (!L || !k) return;
       const right = n % 2 === 0, side = right ? 'r' : 'l', b = B[+li.dataset.layer]; let best = null;
-      for (let c = 0; c < 8; c++) { v3.set(c & 1 ? b.max.x : b.min.x, (b.max.y + b.min.y) / 2, c & 4 ? b.max.z : b.min.z).multiplyScalar(.8).setY((b.max.y + b.min.y) / 2 + off[+li.dataset.layer] * ex); holder.localToWorld(v3); v3.project(cam); const p = [(v3.x + 1) / 2 * cw, (1 - v3.y) / 2 * ch]; if (!best || (right ? p[0] > best[0] : p[0] < best[0])) best = p; }
+      for (let c = 0; c < 8; c++) { v3.set(c & 1 ? b.max.x : b.min.x, (b.max.y + b.min.y) / 2, c & 4 ? b.max.z : b.min.z).multiplyScalar(.8).setY((b.max.y + b.min.y) / 2 + off[+li.dataset.layer] * ex); if (!film) holder.localToWorld(v3); project(v3); const p = [(v3.x + 1) / 2 * cw, (1 - v3.y) / 2 * ch]; if (!best || (right ? p[0] > best[0] : p[0] < best[0])) best = p; }
       const y = Math.max(best[1], prev[side] + (tall ? 46 : 58)); prev[side] = y; const w = li.offsetWidth, m = tall ? 14 : cw * .08, x = right ? cw - m - w : m;
       li.style.transform = `translate(${x}px,${y - li.offsetHeight - 5}px)`; const from = right ? cw - m : m, end = mix(from, best[0], k);
       d += `M${from} ${y}H${end}`; if (k > .97) d += `M${best[0]} ${best[1]}m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0`; if (Math.abs(y - best[1]) > 1 && k > .97) d += `M${best[0]} ${y}V${best[1]}`;
@@ -355,7 +386,8 @@ async function start() {
   }
 
   story.classList.add('live'); layout();
-  await (renderer.compileAsync ? renderer.compileAsync(scene, cam) : 0); draw(performance.now()); canvas.classList.add('on');
+  if (film) { tape.near = () => { dirty = true; }; tape.load(); } else if (renderer.compileAsync) await renderer.compileAsync(scene, cam);
+  draw(performance.now()); canvas.classList.add('on');
   new ResizeObserver(layout).observe(story); addEventListener('resize', layout);
   let slow = 0, frames = 0, prev = 0;
   const steps = $$('.steps li').map(li => [li, $('.num', li)]);
@@ -363,7 +395,7 @@ async function start() {
     const r = story.getBoundingClientRect(), vis = r.bottom > 0 && !document.hidden, moving = view !== scrollY || Math.abs(px - sx) + Math.abs(py - sy) > .002 || want !== shown;
     if (tall) for (const [li, n] of steps) li.style.opacity = clamp((n.getBoundingClientRect().top / vh - .46) * 8); else for (const [li] of steps) li.style.opacity = '';
     if (vis && (dirty || moving || (spins.length && !calm))) { draw(now); dirty = false; view = scrollY;
-      if (moving && now - prev < 200 && frames < 60) { slow += now - prev; if (++frames === 60 && slow / 60 > 32) { renderer.setPixelRatio(1); renderer.setSize(canvas.clientWidth, canvas.clientHeight, false); key.shadow.mapSize.setScalar(512); key.shadow.map?.dispose(); key.shadow.map = null; } } }
+      if (!film && moving && now - prev < 200 && frames < 60) { slow += now - prev; if (++frames === 60 && slow / 60 > 32) { renderer.setPixelRatio(1); renderer.setSize(canvas.clientWidth, canvas.clientHeight, false); key.shadow.mapSize.setScalar(512); key.shadow.map?.dispose(); key.shadow.map = null; } } }
     last = prev = now;
   };
 }
@@ -371,5 +403,5 @@ async function start() {
 let tick = null;
 const loop = t => { lenis?.raf(t); tone(); tick?.(t); requestAnimationFrame(loop); };
 requestAnimationFrame(loop);
-if (T && $('#model') && root.classList.contains('gl')) start().then(f => { tick = f; root.dataset.stage = 'on'; }).catch(e => { console.warn('stage:', e); $('.story').classList.remove('live'); root.classList.remove('gl'); root.dataset.stage = 'off'; });
+if (T && $('#model') && root.classList.contains('gl')) start().catch(e => { console.warn('film:', e); return start(true); }).then(f => { tick = f; root.dataset.stage = 'on'; }).catch(e => { console.warn('stage:', e); $('.story').classList.remove('live'); root.classList.remove('gl'); root.dataset.stage = 'off'; });
 })();

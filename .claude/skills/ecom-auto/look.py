@@ -179,6 +179,22 @@ def clean_model(m):
         raise Bad("המבנה לא תקין: %s %s" % (type(e).__name__, e))
 
 
+def fingerprint(model):
+    return hashlib.sha1(json.dumps(model, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
+
+
+def film_for(d, model):
+    """The frames studio.py rendered, only if they show this exact model and none is missing."""
+    try:
+        with open(os.path.join(d, "film", "film.json"), encoding="utf-8") as f:
+            m = json.load(f)
+        if m["model"] != fingerprint(model) or not all(os.path.exists(os.path.join(d, "film", x, "%03d.webp" % (len(m["frames"]) - 1))) for x in ("", "s")):
+            return None
+        return {**{k: m[k] for k in ("counts", "frames", "boxes")}, "v": m["model"]}
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def model_for(d, prod):
     """What stands on the stage: a real 3D file, the model written for this product, or its photos. None when there is nothing to show."""
     if prod.get("stage") == "off":
@@ -189,7 +205,9 @@ def model_for(d, prod):
         return {"file": "model.glb"}
     if prod.get("model") and prod.get("stage") != "photos":
         try:
-            return clean_model(prod["model"])
+            m = clean_model(prod["model"])
+            film = film_for(d, m)
+            return {**m, "film": film} if film else m
         except Bad:
             pass
     photos = list(dict.fromkeys((prod.get("images") or {}).values()))
@@ -210,6 +228,8 @@ def review(d, cfg, prod):
         out.append("הבמה מציגה צילומים. מודל תלת־ממד יאפשר גם פירוק לשכבות")
     elif "layers" in m and sum(bool(l["label"]) for l in m["layers"]) < 3:
         out.append("פחות משלוש שכבות עם שם: הפירוק בגלילה ייראה דל")
+    elif "layers" in m and "film" not in m:
+        out.append("המוצר מצויר חי בדפדפן. studio.py film ירנדר אותו ב־Blender ברמה גבוהה יותר")
     if len(c["headline"]) > 32:
         out.append("הכותרת ארוכה (%d תווים). עד 24 תווים היא תופיע ענקית" % len(c["headline"]))
     if any(len(a) > 22 for a, _ in c["how"]):

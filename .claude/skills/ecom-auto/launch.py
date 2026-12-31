@@ -81,6 +81,9 @@ GL = """<script>try{const c=document.createElement('canvas');if(c.getContext('we
 FIT = "<script>{const h=document.querySelector('h1'),n=h.textContent.length;h.dataset.len=n<15?'s':n<29?'m':'l'}</script>"
 
 
+REEL = """<script>if(!matchMedia('(forced-colors:active)').matches)document.documentElement.classList.add('gl')</script>"""  # frames need no 3D support
+
+
 def head(title, desc, cfg, stage=False):
     ph = ""
     if cfg["growth"].get("posthog_key"):
@@ -93,7 +96,7 @@ def head(title, desc, cfg, stage=False):
             '<meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>'
             '<meta name="description" content="%s"><meta name="claude:search" content="%s">'
             '<link rel="stylesheet" href="style.css">%s%s</head><body><a class="skip" href="#main">דילוג לתוכן</a>'
-            % (E(title), E(desc), E(desc), (GL + "".join('<script defer src="%s?v=%s"></script>' % (n, look.version(n)) for n in ("three.min.js", "stage.js"))) if stage else "", ph))
+            % (E(title), E(desc), E(desc), ((REEL if stage == "film" else GL) + "".join('<script defer src="%s?v=%s"></script>' % (n, look.version(n)) for n in ("three.min.js", "stage.js"))) if stage else "", ph))
 
 
 def foot(cfg):
@@ -105,12 +108,24 @@ def foot(cfg):
                who or "פרטי העסק יופיעו כאן לפני פתיחת המכירה."))
 
 
+def local(prod):
+    """True when the owner holds the stock in Israel and ships it."""
+    return bool(prod["supplier"].get("own"))
+
+
+def delivery(cfg, prod):
+    """Working days from order to door: the product's own promise, or the store's."""
+    lead, days = cfg["ship"]["supplier_lead_days"], cfg["ship"]["transit_days"]
+    return tuple(prod["supplier"].get("days") or (lead + days[0], lead + days[1]))
+
+
 def build(d, cfg, prod, engine=False):
     """engine=True: the store runs behind engine/server.py, which takes the order itself."""
     site, c, name = os.path.join(d, "site"), prod["copy"], cfg["store"]["name"]
     live = not any(link_problem(o["payment_link"]) for o in prod["options"])
-    lead, (t1, t2) = cfg["ship"]["supplier_lead_days"], cfg["ship"]["transit_days"]
-    eta = "%d עד %d ימי עסקים" % (lead + t1, lead + t2)
+    own, (t1, t2) = local(prod), delivery(cfg, prod)
+    eta = "%d עד %d ימי עסקים" % (t1, t2)
+    comes = "נשלח מישראל" if own else 'מגיע מחו"ל'
     model, art = look.model_for(d, prod), {}
     for n in ("hero", "layers", "cat"):
         photo, svg = (prod.get("images") or {}).get(n), os.path.join(d, "art", n + ".svg")
@@ -143,7 +158,7 @@ def build(d, cfg, prod, engine=False):
               if shape > 1 else '<section class="open flat" data-tone="light"><div class="band"><p class="note">%s</p>%s</div></section>' % (E(c["how_note"]), art["layers"]))
     ticks = "".join('<line x1="100" y1="6" x2="100" y2="%d" transform="rotate(%d 100 100)" style="--k:%d"/>' % (16 if k % 5 else 20, k * 6, k) for k in range(60))
     cards = ['<li class="card xl"><div class="dial"><svg viewBox="0 0 200 200" aria-hidden="true">%s</svg><span class="big" data-count="14">14</span></div><h3>ימים לביטול</h3><p>מיום קבלת המוצר</p></li>' % ticks,
-             '<li class="card w"><svg class="route" viewBox="0 0 400 64" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" vector-effect="non-scaling-stroke" d="M396 56C300 56 300 8 200 26S90 60 6 10"/></svg><h3>משלוח כלול במחיר</h3><p>מגיע מחו"ל, בדרך כלל תוך %s</p></li>' % eta]
+             '<li class="card w"><svg class="route" viewBox="0 0 400 64" preserveAspectRatio="none" aria-hidden="true"><path pathLength="1" vector-effect="non-scaling-stroke" d="M396 56C300 56 300 8 200 26S90 60 6 10"/></svg><h3>משלוח כלול במחיר</h3><p>%s, בדרך כלל תוך %s</p></li>' % (comes, eta)]
     left = (len(c["uses"]) - 2) % 4 if len(c["uses"]) > 2 else 0  # two sit next to the shipping card; one or two in the last row are wide
     for i, (a, b) in enumerate(c["uses"]):
         w = left in (1, 2) and i >= len(c["uses"]) - left
@@ -152,7 +167,7 @@ def build(d, cfg, prod, engine=False):
     shots = list(dict.fromkeys((prod.get("images") or {}).values())) if model and "photos" not in model else []
     fine = " הדגם התלת־ממדי הוא הדמיה, וייתכנו הבדלים מהמוצר." if model and "photos" not in model else ""
     data = json.dumps(model, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c") if model else ""
-    page = head(name + ", " + prod["name"], c["subhead"], cfg, stage=bool(model)) + top + f"""
+    page = head(name + ", " + prod["name"], c["subhead"], cfg, stage="film" if (model or {}).get("film") else bool(model)) + top + f"""
 <main id="main"><div class="story">{'<div class="track"><canvas id="stage" aria-hidden="true"></canvas></div>' if model else ''}
 <section class="hero dark" data-tone="dark"><h1>{E(c['headline'])}</h1>{FIT}{art['hero']}
 <div class="say"><p>{E(c['subhead'])}</p><a class="btn" href="#buy">בחירת כמות, החל מ־{base} ₪</a></div></section>
@@ -164,7 +179,7 @@ def build(d, cfg, prod, engine=False):
 <form id="order"><fieldset class="opts"><legend>כמה להזמין?</legend>{opts}</fieldset>{fields}
 <button class="btn" type="submit">לתשלום מאובטח, <span id="sum">{chosen['price']}</span> ₪</button>
 <p id="msg" role="status"></p>
-<p class="fine">המשלוח כלול במחיר ומגיע מחו"ל, בדרך כלל תוך {eta}. ביטול עד 14 יום מהקבלה.{fine}</p></form>
+<p class="fine">המשלוח כלול במחיר ו{comes}, בדרך כלל תוך {eta}. ביטול עד 14 יום מהקבלה.{fine}</p></form>
 <dl>{pairs(c['specs'], '<div><dt>%s</dt><dd>%s</dd></div>')}</dl>
 {'<div class="shots">%s</div>' % "".join('<img src="%s" alt="%s" loading="lazy">' % (E(u), E(prod["name"])) for u in shots) if shots else ''}</div></section></div>
 <section class="faq" id="faq" data-tone="light"><h2>לפני שמזמינים</h2><div>{pairs([(f['q'], f['a']) for f in c['faq']], '<details><summary>%s</summary><p>%s</p></details>')}</div></section>
@@ -184,17 +199,25 @@ const st=$('.sticky'),on=new Set,io=new IntersectionObserver(x=>{x.forEach(e=>on
     if model and model.get("file") == "model.glb":
         shutil.copyfile(os.path.join(d, "art", "model.glb"), os.path.join(site, "model.glb"))
 
+    if model and model.get("film"):  # hard links where possible: the frames are a few megabytes and never edited in place
+        def link(a, b):
+            try:
+                os.link(a, b)
+            except OSError:
+                shutil.copyfile(a, b)
+        shutil.copytree(os.path.join(d, "film"), os.path.join(site, "film"), copy_function=link, ignore=shutil.ignore_patterns("*.json"))
+
     contact = E(cfg["business"]["email"] or "כתובת הדוא\"ל שתופיע בתחתית האתר")
     docs = {
         "shipping.html": ("משלוחים וביטולים", [
-            ("זמן אספקה", [f"המוצר נשלח מספק בחו\"ל ישירות אליכם. הזמן הצפוי: {eta} ממועד ההזמנה. המשלוח כלול במחיר."]),
+            ("זמן אספקה", [("המוצר נשלח אליכם מישראל." if own else "המוצר נשלח מספק בחו\"ל ישירות אליכם.") + f" הזמן הצפוי: {eta} ממועד ההזמנה. המשלוח כלול במחיר."]),
             ("ביטול הזמנה", ["אפשר לבטל בכתב מרגע ההזמנה ועד 14 יום מיום קבלת המוצר או מיום קבלת מסמך פרטי העסקה, לפי המאוחר.",
               "אדם עם מוגבלות, בני 65 ומעלה ועולים חדשים רשאים לבטל תוך ארבעה חודשים, אם העסקה כללה שיחה עם העסק, כולל בצ'אט.",
               "בביטול שלא עקב פגם או אי־התאמה ייגבו דמי ביטול של 5% ממחיר המוצר או 100 ₪, לפי הנמוך, והחזרת המוצר היא על חשבון הלקוח.",
               "הגיע מוצר פגום או שונה ממה שהוזמן, או שלא סופק בזמן? ההחזר מלא וללא דמי ביטול.",
               "ההחזר יבוצע תוך 14 יום מקבלת הודעת הביטול."]),
             ("איך מבטלים", [f"שולחים שם, מספר הזמנה וטלפון אל {contact}."]),
-            ("מכס ומע\"מ", ["ההזמנה נשלחת כיבוא אישי. אם יידרש תשלום מס על חבילה שהזמנתם כאן, פנו אלינו לפני התשלום."])]),
+            *([] if own else [("מכס ומע\"מ", ["ההזמנה נשלחת כיבוא אישי. אם יידרש תשלום מס על חבילה שהזמנתם כאן, פנו אלינו לפני התשלום."])])]),
         "terms.html": ("תקנון", [
             ("המוכר", [("העסק: " + E(cfg["business"]["legal_name"])) if cfg["business"]["legal_name"] else "פרטי המוכר המלאים יופיעו בתחתית האתר לפני פתיחת המכירה."]),
             ("ההזמנה", ["ההזמנה מתקבלת לאחר אישור התשלום אצל ספק הסליקה. המחירים בשקלים וכוללים משלוח.",
@@ -204,7 +227,7 @@ const st=$('.sticky'),on=new Set,io=new IntersectionObserver(x=>{x.forEach(e=>on
             ("דין", ["על התקנון חל הדין הישראלי. אין בו כדי לגרוע מזכויות לפי חוק הגנת הצרכן."])]),
         "privacy.html": ("פרטיות", [
             ("מה נאסף", ["שם, טלפון, כתובת ודוא\"ל שתמסרו בעמוד התשלום, לצורך אספקת ההזמנה ושירות. פרטי כרטיס האשראי נמסרים לספק הסליקה בלבד ואינם מגיעים אלינו."]),
-            ("למי מועבר", ["לספק הסליקה, לספק המוצר ולחברת המשלוחים, כולל מחוץ לישראל, ככל שנדרש למשלוח."]),
+            ("למי מועבר", ["לספק הסליקה ולחברת המשלוחים, ככל שנדרש למשלוח." if own else "לספק הסליקה, לספק המוצר ולחברת המשלוחים, כולל מחוץ לישראל, ככל שנדרש למשלוח."]),
             ("מדידה", ["באתר פועל כלי מדידה (PostHog) שאוסף נתוני שימוש כדי לשפר את העמוד." if cfg["growth"].get("posthog_key") else ("האתר שומר עוגייה אחת משלו, כדי לספור ביקורים ולדעת מאיזו מודעה הגיעה הזמנה. המידע לא נמסר לרשתות פרסום." if engine else "אין באתר כרגע כלי מעקב או פרסום.")]),
             ("הזכויות שלכם", [f"אפשר לבקש לעיין במידע, לתקן אותו או למחוק אותו בפנייה אל {contact}."])]),
         "accessibility.html": ("נגישות", [
@@ -235,11 +258,11 @@ def check(cfg, prod, d=""):
     if miss:
         err.append("פרטי עסק שחייבים להופיע באתר: " + ", ".join(miss))
     if not prod["facts_verified"]:
-        err.append("המפרט, המחיר והמשלוח לישראל לא אומתו מול עמוד הספק: " + prod["supplier"]["url"])
+        err.append("המפרט, העלות והמשלוח של המוצר שלך עוד לא אושרו" if local(prod) else "המפרט, המחיר והמשלוח לישראל לא אומתו מול עמוד הספק: " + prod["supplier"]["url"])
     for r in numbers(cfg, prod):
         if r["profit"] <= 0:
             err.append("%s מפסיד כסף" % r["label"])
-        if r["price_usd"] > 75:
+        if r["price_usd"] > 75 and not local(prod):
             warn.append("%s עולה מעל 75$: הלקוח עלול לשלם מע\"מ ביבוא" % r["label"])
     if not prod["sample_received"]:
         warn.append("עוד לא הגיעה דוגמית, והאתר מציג איורים ולא צילומים")
