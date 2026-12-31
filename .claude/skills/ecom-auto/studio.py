@@ -8,7 +8,7 @@
   studio.py ads    --dir store            square pictures for ads and posts            -> store/studio/
 
 The model format is model-guide.md. look.clean_model() has already checked it, so only known shapes and numbers get here."""
-import argparse, importlib.util, json, math, os, shutil, subprocess, sys, tempfile, time
+import argparse, importlib.util, json, math, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.join(os.path.expanduser("~"), ".ecom-studio")
@@ -69,6 +69,26 @@ POSES = {"lie": {"hero": [38, -28, 6], "steps": [[46, -20, 0], [32, 24, 0], [62,
          "face": {"hero": [76, -4, 24], "steps": [[84, 0, 4], [80, 0, -12], [86, 0, 14]], "open": [24, -30, 8], "dive": [40, -40, 22], "buy": [86, 0, 0]}}
 
 
+def soften(np, a):
+    """Alpha of one frame: the shadow fades with the distance from the product, so it never ends in the straight edge of the picture."""
+    w = a.shape[0]
+
+    def blur(m, r):
+        for _ in range(3):
+            for ax in (0, 1):
+                q = np.cumsum(np.pad(m, [(r + 1, r) if k == ax else (0, 0) for k in (0, 1)], mode="edge"), axis=ax, dtype=np.float64)
+                n = q.shape[ax]
+                m = (np.take(q, range(2 * r + 1, n), ax) - np.take(q, range(n - 2 * r - 1), ax)) / (2 * r + 1)
+        return m
+
+    solid = (a > .97).astype(np.float64)
+    f = np.clip((blur(solid, max(1, w // 18)) - .015) / .42, 0, 1)
+    f = np.maximum(f * f * (3 - 2 * f), np.clip(blur(solid, 2) * 4, 0, 1))  # the smooth outline of the product itself stays
+    e = np.clip((1 - np.abs(np.linspace(-1, 1, w))) / .2, 0, 1)
+    e = e * e * (3 - 2 * e)
+    return (a * f * np.outer(e, e)).astype(np.float32)
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("cmd", choices=["check", "setup", "stills", "film", "ads", "render"])
@@ -88,6 +108,14 @@ def main():
     t = time.time()
     out = make(x.dir, x.cmd, x.quick)
     print("מוכן תוך %d שניות: %s" % (time.time() - t, out))
+
+
+def visual(line):
+    """The letters in the order they are drawn, left to right: Hebrew is turned around, numbers and Latin words inside it are not."""
+    if not re.search("[\u05d0-\u05ea]", line):
+        return line
+    back = line[::-1].translate(str.maketrans("()[]", ")(]["))
+    return re.sub(r"[0-9A-Za-z](?:[0-9A-Za-z.,:%-]*[0-9A-Za-z])?", lambda m: m.group()[::-1], back)
 
 
 def make(d, what, quick=False):
@@ -293,8 +321,12 @@ def render(job):
         cu = bpy.data.curves.new("t", "FONT")
         if os.path.exists(font):
             cu.font = bpy.data.fonts.load(font, check_existing=True)
-        rtl = lambda s: s[::-1] if any("\u05d0" <= ch <= "\u05ea" for ch in s) else s
-        cu.body, cu.size, cu.align_x, cu.align_y = "\n".join(rtl(l) for l in text.split("\n")), size, "CENTER", "CENTER"
+        latin = font.replace("-hebrew.woff2", "-latin.woff2")  # the Hebrew file has no digits, full stops or Latin letters
+        if latin != font and os.path.exists(latin):
+            cu.font_bold = bpy.data.fonts.load(latin, check_existing=True)
+        cu.body, cu.size, cu.align_x, cu.align_y = "\n".join(visual(l) for l in text.split("\n")), size, "CENTER", "CENTER"
+        for ch, f in zip(cu.body, cu.body_format):
+            f.use_bold = "!" <= ch <= "\u00ff"
         o = bpy.data.objects.new("t", cu)
         sc.collection.objects.link(o)
         me = bpy.data.meshes.new_from_object(o.evaluated_get(bpy.context.evaluated_depsgraph_get()))
@@ -634,9 +666,7 @@ def render(job):
             w = im.size[0]
             px = np.empty(w * w * 4, np.float32)
             im.pixels.foreach_get(px)
-            e = np.clip((1 - np.abs(np.linspace(-1, 1, w))) / .2, 0, 1)  # the shadow fades out before the edge of the picture
-            e = e * e * (3 - 2 * e)
-            px[3::4] *= np.outer(e, e).ravel().astype(np.float32)
+            px[3::4] = soften(np, px[3::4].reshape(w, w)).ravel()
             im.pixels.foreach_set(px)
             im.file_format = "WEBP"
             im.save(filepath=os.path.join(out, n), quality=86)
