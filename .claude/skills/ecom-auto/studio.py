@@ -69,8 +69,8 @@ POSES = {"lie": {"hero": [38, -28, 6], "steps": [[46, -20, 0], [32, 24, 0], [62,
          "face": {"hero": [76, -4, 24], "steps": [[84, 0, 4], [80, 0, -12], [86, 0, 14]], "open": [24, -30, 8], "dive": [40, -40, 22], "buy": [86, 0, 0]}}
 
 
-def soften(np, a):
-    """Alpha of one frame: the shadow fades with the distance from the product, so it never ends in the straight edge of the picture."""
+def soften(np, a, body=None):
+    """Alpha of one frame (body: the outline of a see-through product): the shadow fades with the distance from the product, so it never ends in the straight edge of the picture."""
     w = a.shape[0]
 
     def blur(m, r):
@@ -81,7 +81,7 @@ def soften(np, a):
                 m = (np.take(q, range(2 * r + 1, n), ax) - np.take(q, range(n - 2 * r - 1), ax)) / (2 * r + 1)
         return m
 
-    solid = (a > .97).astype(np.float64)
+    solid = (a > .97 if body is None else body > .5).astype(np.float64)
     f = np.clip((blur(solid, max(1, w // 18)) - .015) / .42, 0, 1)
     f = np.maximum(f * f * (3 - 2 * f), np.clip(blur(solid, 2) * 4, 0, 1))  # the smooth outline of the product itself stays
     e = np.clip((1 - np.abs(np.linspace(-1, 1, w))) / .2, 0, 1)
@@ -648,6 +648,18 @@ def render(job):
     size, small, frames, qs = 800 if quick else 1200 if gpu else 1000, 860, [], [quat(r) for _, r, _ in states]
     os.makedirs(os.path.join(out, "s"), exist_ok=True)
     total = sum(counts) + 1
+    view, flat = sc.view_layers[0], None
+    if any(m.get("kind") in ("glass", "liquid", "gem") for m in model["materials"].values()):
+        flat = material({"kind": "matte", "color": "#ffffff"})  # glass is as see-through as a shadow, so its outline is drawn on its own
+
+    def alpha(path):
+        im = bpy.data.images.load(path)
+        px = np.empty(im.size[0] ** 2 * 4, np.float32)
+        im.pixels.foreach_get(px)
+        bpy.data.images.remove(im)
+        os.unlink(path)
+        return px[3::4].reshape(int(len(px) ** .5) // 2, -1)
+
     for i, c in enumerate(counts + [1]):
         for j in range(c):
             t = j / c
@@ -660,13 +672,20 @@ def render(job):
             if os.path.exists(os.path.join(out, "s", n)):  # written last, so this frame is complete
                 frames.append([round(float(x), 4) for x in f + [max(f[2], f[3]) * 1.28]])
                 continue
-            side = shoot(raw, f, size if quick else int(size * (1.5 if gpu else 1.2)) if near else size, 12 if quick or near and not gpu else 24 if near else 36 if gpu else 16)
+            wide = size if quick else int(size * (1.5 if gpu else 1.2)) if near else size
+            side = shoot(raw, f, wide, 12 if quick or near and not gpu else 24 if near else 36 if gpu else 16)
             frames.append([round(float(x), 4) for x in f + [side]])
+            body = None
+            if flat:
+                view.material_override, floor.hide_render = flat, True
+                shoot(raw[:-4] + "-body.png", f, wide, 1)
+                view.material_override, floor.hide_render = None, False
+                body = alpha(raw[:-4] + "-body.png")
             im = bpy.data.images.load(raw)
             w = im.size[0]
             px = np.empty(w * w * 4, np.float32)
             im.pixels.foreach_get(px)
-            px[3::4] = soften(np, px[3::4].reshape(w, w)).ravel()
+            px[3::4] = soften(np, px[3::4].reshape(w, w), body).ravel()
             im.pixels.foreach_set(px)
             im.file_format = "WEBP"
             im.save(filepath=os.path.join(out, n), quality=86)
