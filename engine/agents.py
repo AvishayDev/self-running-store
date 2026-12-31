@@ -788,7 +788,7 @@ class Engine:
         if self.c.demo or self.busy or not p.get("model") or p.get("model_file") or p.get("stage", "model") != "model" or not studio.command():
             return
         m = LOOK.model_for(self.c.store, p)
-        if not m or "layers" not in m or "film" in m or not self.c.once("film:" + LOOK.fingerprint(m), 30):
+        if not m or "layers" not in m or "film" in m or not self.c.once("film:" + LOOK.fingerprint(m), 1):
             return
 
         def go():

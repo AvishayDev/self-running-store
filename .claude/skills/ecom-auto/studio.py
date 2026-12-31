@@ -108,9 +108,19 @@ def make(d, what, quick=False):
         run({**job, "out": final}, 1800)
         return final
     tmp = final + ".new"
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
-    run({**job, "out": tmp})
+    key, mark = "%s %s %s" % (look.fingerprint(model), look.version("../studio.py"), quick), os.path.join(tmp, "job.txt")
+    try:
+        with open(mark, encoding="utf-8") as f:
+            same = f.read() == key
+    except OSError:
+        same = False
+    if not same:  # a render that was cut off goes on from its last frame
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(key)
+    run({**job, "out": tmp}, 6 * 3600)
+    os.unlink(mark)
     with open(os.path.join(tmp, "film.json"), encoding="utf-8") as f:
         man = json.load(f)
     man["model"] = look.fingerprint(model)
@@ -615,6 +625,9 @@ def render(job):
             n = "%03d.webp" % len(frames)
             near = 5 <= i <= 8  # the close-ups fill more than the screen
             raw = os.path.join(out, "raw.png")
+            if os.path.exists(os.path.join(out, "s", n)):  # written last, so this frame is complete
+                frames.append([round(float(x), 4) for x in f + [max(f[2], f[3]) * 1.28]])
+                continue
             side = shoot(raw, f, size if quick else int(size * (1.5 if gpu else 1.2)) if near else size, 12 if quick or near and not gpu else 24 if near else 36 if gpu else 16)
             frames.append([round(float(x), 4) for x in f + [side]])
             im = bpy.data.images.load(raw)
@@ -628,7 +641,8 @@ def render(job):
             im.file_format = "WEBP"
             im.save(filepath=os.path.join(out, n), quality=86)
             im.scale(small, small)
-            im.save(filepath=os.path.join(out, "s", n), quality=80)
+            im.save(filepath=os.path.join(out, "part.webp"), quality=80)
+            os.replace(os.path.join(out, "part.webp"), os.path.join(out, "s", n))
             bpy.data.images.remove(im)
             os.unlink(raw)
             print("frame %d/%d" % (len(frames), total), flush=True)
